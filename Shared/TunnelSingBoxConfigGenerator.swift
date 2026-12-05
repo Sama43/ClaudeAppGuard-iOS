@@ -59,7 +59,25 @@ enum TunnelSingBoxConfigGenerator {
         "gstatic.com",
         "googleusercontent.com",
         "google.com",
-        "appleid.apple.com"
+        "accounts.youtube.com",
+        "youtube.com",
+        "ytimg.com",
+        "ggpht.com",
+        "recaptcha.net",
+        "pki.goog",
+        "g.co",
+        "goo.gl",
+        "withgoogle.com",
+        "gvt1.com",
+        "gvt2.com",
+        "google-analytics.com",
+        "googletagmanager.com",
+        "firebaseapp.com",
+        "firebaseio.com",
+        "web.app",
+        "appleid.apple.com",
+        "idmsa.apple.com",
+        "appleid.cdn-apple.com"
     ]
 
     /// Generates a non-TUN probe-only config for isolated single-node speed testing in main app.
@@ -163,7 +181,9 @@ enum TunnelSingBoxConfigGenerator {
         var routeRules: [[String: Any]] = [
             // Hijack DNS port 53 immediately before sniff so domestic DNS queries never wait on protocol sniffing.
             ["port": [53], "action": "hijack-dns"],
-            ["action": "sniff", "timeout": "100ms"],
+            // Sniff HTTP/HTTPS/QUIC ports (80/443) with full 300ms budget so OAuth/Claude TLS SNI is never missed,
+            // while non-web domestic ports (Bilibili/Douyin custom protocols) bypass sniff completely.
+            ["port": [80, 443], "action": "sniff", "timeout": "300ms"],
             ["protocol": "dns", "action": "hijack-dns"],
             // Local probe inbound ALWAYS routes strictly via proxy for Exit IP Watchdog
             ["inbound": ["mixed-in"], "outbound": proxyTag]
