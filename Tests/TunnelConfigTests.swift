@@ -21,20 +21,29 @@ struct TunnelConfigTests {
             precondition(selector["outbounds"] as? [String] == ["sealed", tag])
             precondition(selector["interrupt_exist_connections"] as? Bool == true)
             let dns = root["dns"] as! [String: Any]
-            precondition(dns["strategy"] as? String == "ipv4_only")
             precondition(dns["reverse_mapping"] as? Bool == true)
+            if global {
+                precondition(dns["strategy"] as? String == "ipv4_only")
+            } else {
+                precondition(dns["strategy"] == nil)
+            }
             let dnsServers = dns["servers"] as! [[String: Any]]
             let dnsRemote = dnsServers.first { $0["tag"] as? String == "dns_remote" }!
             precondition(dnsRemote["detour"] as? String == "guard")
             let dnsRules = dns["rules"] as! [[String: Any]]
-            precondition(dnsRules.contains { ($0["query_type"] as? [String])?.contains("AAAA") == true && $0["action"] as? String == "predefined" && $0["rcode"] as? String == "NOERROR" })
-            precondition(dnsRules.contains { ($0["query_type"] as? [String])?.contains("HTTPS") == true && $0["action"] as? String == "predefined" && $0["rcode"] as? String == "NOERROR" })
+            precondition(dnsRules.contains { ($0["query_type"] as? [String])?.contains("AAAA") == true && $0["action"] as? String == "predefined" && $0["rcode"] as? String == "NOERROR" && (global || $0["domain_suffix"] != nil) })
+            precondition(dnsRules.contains { ($0["query_type"] as? [String])?.contains("HTTPS") == true && $0["action"] as? String == "predefined" && $0["rcode"] as? String == "NOERROR" && (global || $0["domain_suffix"] != nil) })
             let route = root["route"] as! [String: Any]
             precondition(route["final"] as? String == (global ? "guard" : "direct"))
             let rules = route["rules"] as! [[String: Any]]
-            precondition(rules.contains { $0["ip_version"] as? Int == 6 && $0["action"] as? String == "reject" })
             precondition(rules.contains { $0["inbound"] as? [String] == ["mixed-in"] && $0["outbound"] as? String == tag })
-            if !global {
+            if global {
+                precondition(rules.contains { $0["ip_version"] as? Int == 6 && $0["action"] as? String == "reject" && $0["domain_suffix"] == nil })
+            } else {
+                // Split mode must NOT reject domestic IPv6 (e.g. Bilibili/Douyin HTTPDNS IPv6 CDN).
+                precondition(!rules.contains { $0["ip_version"] as? Int == 6 && $0["action"] as? String == "reject" && $0["domain_suffix"] == nil })
+                precondition(rules.contains { $0["ip_version"] as? Int == 6 && $0["domain_suffix"] != nil && $0["action"] as? String == "reject" })
+                precondition(rules.contains { ($0["ip_cidr"] as? [String])?.contains("2607:6bc0::/48") == true && $0["action"] as? String == "reject" })
                 precondition(rules.contains { $0["domain_suffix"] != nil && $0["outbound"] as? String == "guard" })
                 precondition(rules.contains { ($0["ip_cidr"] as? [String])?.contains("160.79.104.0/21") == true && $0["outbound"] as? String == "guard" })
             }

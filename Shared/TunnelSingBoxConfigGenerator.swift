@@ -43,10 +43,13 @@ enum TunnelSingBoxConfigGenerator {
     ]
 
     /// Anthropic AS399358 IP ranges so even pre-VPN cached DNS or SNI-less traffic never goes direct.
-    static let anthropicIpCidrs: [String] = [
-        "160.79.104.0/21",
+    static let anthropicIpv4Cidrs: [String] = [
+        "160.79.104.0/21"
+    ]
+    static let anthropicIpv6Cidrs: [String] = [
         "2607:6bc0::/48"
     ]
+    static let anthropicIpCidrs: [String] = anthropicIpv4Cidrs + anthropicIpv6Cidrs
 
     static let authHelperDomainSuffixes: [String] = [
         "accounts.google.com",
@@ -103,7 +106,10 @@ enum TunnelSingBoxConfigGenerator {
         var proxyOutbound = try decodeOutbound(node)
         proxyOutbound["tag"] = proxyTag
         if proxyOutbound["domain_resolver"] == nil {
-            proxyOutbound["domain_resolver"] = "dns_local"
+            proxyOutbound["domain_resolver"] = [
+                "server": "dns_local",
+                "strategy": "ipv4_only"
+            ]
         }
 
         let targetDomains = settings.includeAuthHelperDomains
@@ -111,7 +117,8 @@ enum TunnelSingBoxConfigGenerator {
             : claudeDomainSuffixes
 
         // DNS servers: pure IPv4 DoH over guard + reverse_mapping so remote dual-stack proxies (AnyTLS/HiNet)
-        // receive IPv4 target addresses instead of hostnames that could dial out over IPv6!
+        // receive IPv4 target addresses for Claude instead of hostnames that could dial out over IPv6,
+        // while split-mode domestic apps (Bilibili/Douyin) keep full native IPv4+IPv6 DNS & HTTPDNS!
         let dnsServers: [[String: Any]] = [
             [
                 "tag": "dns_remote",
@@ -138,20 +145,15 @@ enum TunnelSingBoxConfigGenerator {
                 "rcode": "NOERROR"
             ])
         } else {
-            // Suppress ALL AAAA queries system-wide so IPv6 is disabled without leaking outside the VPN.
-            dnsRules.append([
-                "query_type": ["AAAA"],
-                "action": "predefined",
-                "rcode": "NOERROR"
-            ])
-            // Suppress HTTPS/SVCB records for Claude/Auth domains so iOS never uses ipv4hint/ECH/QUIC bypass.
+            // Split mode: ONLY suppress AAAA/HTTPS/SVCB for Claude/Auth domains so domestic apps (Bilibili/Douyin)
+            // keep full IPv4+IPv6 DNS and HTTPDNS CDN loading without stalling!
             dnsRules.append([
                 "domain_suffix": targetDomains,
-                "query_type": ["HTTPS", "SVCB"],
+                "query_type": ["AAAA", "HTTPS", "SVCB"],
                 "action": "predefined",
                 "rcode": "NOERROR"
             ])
-            // Split mode: resolve Claude/Auth A records strictly via remote 1.1.1.1 DoH over guard (IPv4-only, zero local DNS leak).
+            // Resolve Claude/Auth A records strictly via remote 1.1.1.1 DoH over guard (IPv4-only, zero local DNS leak).
             dnsRules.append([
                 "domain_suffix": targetDomains,
                 "server": "dns_remote"
@@ -159,37 +161,45 @@ enum TunnelSingBoxConfigGenerator {
         }
 
         var routeRules: [[String: Any]] = [
-            ["action": "sniff"],
+            // Hijack DNS port 53 immediately before sniff so domestic DNS queries never wait on protocol sniffing.
+            ["port": [53], "action": "hijack-dns"],
+            ["action": "sniff", "timeout": "100ms"],
             ["protocol": "dns", "action": "hijack-dns"],
-            // Reject all IPv6 packets captured by TUN so IPv6 is strictly disabled with zero direct leak.
-            ["ip_version": 6, "action": "reject"],
             // Local probe inbound ALWAYS routes strictly via proxy for Exit IP Watchdog
             ["inbound": ["mixed-in"], "outbound": proxyTag]
         ]
 
         let routeFinal: String
         if settings.globalMode {
-            // Reject UDP 443 QUIC globally so TLS falls back cleanly to TCP
+            // Global mode: strictly reject all IPv6 and UDP 443 QUIC across the tunnel.
+            routeRules.append(["ip_version": 6, "action": "reject"])
             routeRules.append(["network": "udp", "port": [443], "action": "reject"])
             routeFinal = "guard"
         } else {
+            // Split mode: reject IPv6 & UDP 443 ONLY for Claude/Auth/Anthropic so domestic apps' IPv6/QUIC CDN goes direct!
+            routeRules.append(["ip_version": 6, "domain_suffix": targetDomains, "action": "reject"])
+            routeRules.append(["ip_cidr": anthropicIpv6Cidrs, "action": "reject"])
             routeRules.append(["network": "udp", "port": [443], "domain_suffix": targetDomains, "action": "reject"])
-            routeRules.append(["network": "udp", "port": [443], "ip_cidr": anthropicIpCidrs, "action": "reject"])
+            routeRules.append(["network": "udp", "port": [443], "ip_cidr": anthropicIpv4Cidrs, "action": "reject"])
             routeRules.append(["domain_suffix": targetDomains, "outbound": "guard"])
-            routeRules.append(["ip_cidr": anthropicIpCidrs, "outbound": "guard"])
+            routeRules.append(["ip_cidr": anthropicIpv4Cidrs, "outbound": "guard"])
             routeFinal = "direct"
+        }
+
+        var dnsConfig: [String: Any] = [
+            "servers": dnsServers,
+            "rules": dnsRules,
+            "final": settings.globalMode ? "dns_remote" : "dns_local",
+            "reverse_mapping": true
+        ]
+        if settings.globalMode {
+            dnsConfig["strategy"] = "ipv4_only"
         }
 
         let root: [String: Any] = [
             "experimental": ["cache_file": ["enabled": true, "path": cacheURL.path]],
             "log": ["level": "info", "timestamp": false],
-            "dns": [
-                "servers": dnsServers,
-                "rules": dnsRules,
-                "final": settings.globalMode ? "dns_remote" : "dns_local",
-                "strategy": "ipv4_only",
-                "reverse_mapping": true
-            ],
+            "dns": dnsConfig,
             "inbounds": [
                 [
                     "type": "tun",
