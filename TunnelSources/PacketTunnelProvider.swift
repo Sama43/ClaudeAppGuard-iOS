@@ -423,6 +423,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func evaluatePolicyViolation(exitIp: String, countryCode: String) -> String? {
+        if IPv4Address(exitIp) == nil {
+            return "IPv6 出口黑洞熔断！检测到非 IPv4 出口 (\(exitIp))，已强制封锁防止 IPv6 连接"
+        }
         let cc = countryCode.uppercased()
         if settings.blockedCountries.contains(cc) {
             return "高危地区黑洞熔断！出口位于禁止地区 [\(cc)] (\(exitIp))，已封锁官方 Claude"
@@ -450,6 +453,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         ipv4.excludedRoutes = [NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0")]
         net.ipv4Settings = ipv4
 
+        // IPv6 is disabled end-to-end, but it MUST still be captured on TUN: without NEIPv6Route.default(),
+        // iOS would route IPv6 traffic directly over cellular 5G bypassing the VPN. sing-box rejects all IPv6 packets.
         let ipv6 = NEIPv6Settings(addresses: ["fdfe:dcba:9876::1"], networkPrefixLengths: [126])
         ipv6.includedRoutes = [NEIPv6Route.default()]
         net.ipv6Settings = ipv6

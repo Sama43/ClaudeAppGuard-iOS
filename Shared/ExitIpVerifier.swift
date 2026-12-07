@@ -82,6 +82,18 @@ enum ExitIpVerifier {
             return error.localizedDescription
         }
 
+        func acceptIpv4(_ ip: String?, _ loc: String?, source: String) {
+            guard let rawIp = ip?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let rawLoc = loc?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+                  !rawIp.isEmpty, !rawLoc.isEmpty else { return }
+            if IPv4Address(rawIp) != nil {
+                exitIp = rawIp
+                country = rawLoc
+            } else if IPv6Address(rawIp) != nil {
+                errors.append("\(source) 返回 IPv6(\(rawIp)) 已强制拦截")
+            }
+        }
+
         // 1. Primary check: pure IPv4 Cloudflare trace (forces dual-stack proxies like AnyTLS/HiNet to exit over IPv4!)
         let primaryBudget = min(max(3.5, timeoutSec * 0.55), timeoutSec)
         if let url = URL(string: "https://1.1.1.1/cdn-cgi/trace") {
@@ -91,8 +103,7 @@ enum ExitIpVerifier {
                 let (data, resp) = try await session.data(for: req)
                 if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                    let parsed = parseCloudflareTrace(data) {
-                    exitIp = parsed.0
-                    country = parsed.1
+                    acceptIpv4(parsed.0, parsed.1, source: "1.1.1.1")
                 } else {
                     let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
                     errors.append("1.1.1.1 HTTP \(code)")
@@ -112,8 +123,7 @@ enum ExitIpVerifier {
                     let (data, resp) = try await session.data(for: req)
                     if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                        let parsed = parseCloudflareTrace(data) {
-                        exitIp = parsed.0
-                        country = parsed.1
+                        acceptIpv4(parsed.0, parsed.1, source: "1.0.0.1")
                     } else {
                         let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
                         errors.append("1.0.0.1 HTTP \(code)")
@@ -124,7 +134,7 @@ enum ExitIpVerifier {
             }
         }
 
-        // 3. Hostname fallback: www.cloudflare.com trace
+        // 3. Hostname fallback: www.cloudflare.com trace (resolved strictly to IPv4 via sing-box dns_probe)
         if exitIp == nil || country == nil, let url = URL(string: "https://www.cloudflare.com/cdn-cgi/trace") {
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             if remaining > 0.4, !Task.isCancelled {
@@ -134,8 +144,7 @@ enum ExitIpVerifier {
                     let (data, resp) = try await session.data(for: req)
                     if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                        let parsed = parseCloudflareTrace(data) {
-                        exitIp = parsed.0
-                        country = parsed.1
+                        acceptIpv4(parsed.0, parsed.1, source: "CF")
                     } else {
                         let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
                         errors.append("CF HTTP \(code)")
@@ -146,7 +155,7 @@ enum ExitIpVerifier {
             }
         }
 
-        // 4. Final fallback: api.country.is
+        // 4. Final fallback: api.country.is (resolved strictly to IPv4 via sing-box dns_probe)
         if exitIp == nil || country == nil, let url = URL(string: "https://api.country.is/") {
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             if remaining > 0.3, !Task.isCancelled {
@@ -154,8 +163,7 @@ enum ExitIpVerifier {
                     let (data, resp) = try await session.data(for: URLRequest(url: url, timeoutInterval: remaining))
                     if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                        let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                        exitIp = obj["ip"] as? String
-                        country = (obj["country"] as? String)?.uppercased()
+                        acceptIpv4(obj["ip"] as? String, obj["country"] as? String, source: "country.is")
                     } else {
                         let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
                         errors.append("country.is HTTP \(code)")
@@ -169,7 +177,7 @@ enum ExitIpVerifier {
         let latencyMs = max(1, Int((ProcessInfo.processInfo.systemUptime - start) * 1000))
 
         guard ProcessInfo.processInfo.systemUptime <= deadline, let ip = exitIp,
-              IPv4Address(ip) != nil || IPv6Address(ip) != nil, let cc = country,
+              IPv4Address(ip) != nil, let cc = country,
               cc.utf8.count == 2, cc.utf8.allSatisfy({ (65...90).contains($0) }) else {
             var uniqueErrors: [String] = []
             for err in errors where !uniqueErrors.contains(err) {

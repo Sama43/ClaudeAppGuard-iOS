@@ -1,18 +1,28 @@
 import Foundation
 
-/// Generates sing-box 1.14.4 TUN + FakeIP configs for iOS NEPacketTunnelProvider.
+/// Generates sing-box 1.14.4 TUN + IPv4-only FakeIP configs for iOS NEPacketTunnelProvider.
 ///
 /// Addressing (strictly disjoint so FakeIP NEVER collides with TUN or DNS!):
 /// - TUN IPv4: 172.19.0.1/30 (DNS: 172.19.0.2)
-/// - TUN IPv6: fdfe:dcba:9876::1/126
-/// - FakeIP pool: 198.18.0.0/15 & fc00::/18
+/// - TUN IPv6: fdfe:dcba:9876::1/126 (captured ONLY so sing-box rejects all IPv6 packets — zero bypass)
+/// - FakeIP pool: 198.18.0.0/15 (IPv4 only, persisted in cache.db)
+///
+/// End-to-end IPv6 prevention & zero direct-connect leak:
+/// - Every AAAA DNS query gets an empty NOERROR answer (global & split modes) + dns.strategy = ipv4_only.
+/// - Every IPv6 packet entering TUN is immediately rejected (TCP RST / ICMPv6 unreachable) so nothing leaks over 5G IPv6.
+/// - Protected Claude/Auth domains use IPv4-only FakeIP (198.18.0.0/15) so even SNI-less, non-80/443, ECH, or
+///   post-restart traffic can NEVER fall through to direct.
+/// - Before dialing the proxy outbound, both protected traffic (dns_remote) and watchdog probes (dns_probe)
+///   resolve domains to IPv4 literals (strategy: ipv4_only), forcing dual-stack proxies to egress strictly over IPv4.
 enum TunnelSingBoxConfigGenerator {
 
     static let claudeDomainSuffixes: [String] = [
         "claude.ai",
         "anthropic.com",
         "anthropic.ai",
+        "anthropic.dev",
         "claude.com",
+        "claude.site",
         "claudecode.com",
         "claude.gg",
         "claude-assets.com",
@@ -84,9 +94,11 @@ enum TunnelSingBoxConfigGenerator {
     static func generateStandaloneProbe(node: ProxyNode, corePort: Int) throws -> String {
         var proxyOutbound = try decodeOutbound(node)
         proxyOutbound["tag"] = "proxy"
-        if proxyOutbound["domain_resolver"] == nil {
-            proxyOutbound["domain_resolver"] = "dns_bootstrap"
-        }
+        proxyOutbound.removeValue(forKey: "domain_strategy")
+        proxyOutbound["domain_resolver"] = [
+            "server": "dns_bootstrap",
+            "strategy": "ipv4_only"
+        ]
 
         let root: [String: Any] = [
             "log": ["level": "info", "timestamp": false],
@@ -104,6 +116,8 @@ enum TunnelSingBoxConfigGenerator {
             "outbounds": [proxyOutbound],
             "route": [
                 "rules": [
+                    // Resolve hostnames to IPv4 literals through the node so standalone speed tests ALWAYS egress over IPv4.
+                    ["inbound": ["mixed-in"], "action": "resolve", "server": "dns_remote", "strategy": "ipv4_only"],
                     ["inbound": ["mixed-in"], "outbound": "proxy"]
                 ],
                 "final": "proxy",
@@ -123,20 +137,21 @@ enum TunnelSingBoxConfigGenerator {
     ) throws -> String {
         var proxyOutbound = try decodeOutbound(node)
         proxyOutbound["tag"] = proxyTag
-        if proxyOutbound["domain_resolver"] == nil {
-            proxyOutbound["domain_resolver"] = [
-                "server": "dns_local",
-                "strategy": "ipv4_only"
-            ]
-        }
+        proxyOutbound.removeValue(forKey: "domain_strategy")
+        proxyOutbound["domain_resolver"] = [
+            "server": "dns_local",
+            "strategy": "ipv4_only"
+        ]
 
         let targetDomains = settings.includeAuthHelperDomains
             ? (claudeDomainSuffixes + authHelperDomainSuffixes)
             : claudeDomainSuffixes
 
-        // DNS servers: pure IPv4 DoH over guard + reverse_mapping so remote dual-stack proxies (AnyTLS/HiNet)
-        // receive IPv4 target addresses for Claude instead of hostnames that could dial out over IPv6,
-        // while split-mode domestic apps (Bilibili/Douyin) keep full native IPv4+IPv6 DNS & HTTPDNS!
+        // DNS servers:
+        // - dns_remote: 1.1.1.1 DoH over fail-closed guard (zero local ISP DNS leak; blocked when sealed)
+        // - dns_probe: 1.1.1.1 DoH over proxyTag so Exit IP Watchdog resolves hostnames to IPv4 even while guard is sealed
+        // - dns_local: fast domestic DNS (IPv4-only via dns.strategy) for non-Claude apps in split mode
+        // - dns_fakeip: IPv4-only 198.18.0.0/15 pool persisted in cache.db so Claude traffic NEVER leaks direct
         let dnsServers: [[String: Any]] = [
             [
                 "tag": "dns_remote",
@@ -147,31 +162,60 @@ enum TunnelSingBoxConfigGenerator {
                 "detour": "guard"
             ],
             [
+                "tag": "dns_probe",
+                "type": "https",
+                "server": "1.1.1.1",
+                "server_port": 443,
+                "path": "/dns-query",
+                "detour": proxyTag
+            ],
+            [
                 "tag": "dns_local",
                 "type": "udp",
                 "server": "223.5.5.5",
                 "server_port": 53
+            ],
+            [
+                "tag": "dns_fakeip",
+                "type": "fakeip",
+                "inet4_range": "198.18.0.0/15"
             ]
         ]
 
         var dnsRules: [[String: Any]] = []
         if settings.globalMode {
-            // Suppress AAAA + HTTPS/SVCB globally: disables IPv6 and prevents ECH/ipv4hint/QUIC bypass.
+            // Suppress AAAA + HTTPS/SVCB globally: disables IPv6 and prevents ECH/ipv4hint/ipv6hint/QUIC bypass.
             dnsRules.append([
                 "query_type": ["AAAA", "HTTPS", "SVCB"],
                 "action": "predefined",
                 "rcode": "NOERROR"
+            ])
+            dnsRules.append([
+                "query_type": ["A"],
+                "server": "dns_fakeip"
             ])
         } else {
-            // Split mode: ONLY suppress AAAA/HTTPS/SVCB for Claude/Auth domains so domestic apps (Bilibili/Douyin)
-            // keep full IPv4+IPv6 DNS and HTTPDNS CDN loading without stalling!
+            // IPv6 disabled end-to-end: answer ALL AAAA queries empty so NO app (and never Claude/Cloudflare/SDKs)
+            // receives IPv6 addresses or triggers direct IPv6 leaks on 5G cellular.
             dnsRules.append([
-                "domain_suffix": targetDomains,
-                "query_type": ["AAAA", "HTTPS", "SVCB"],
+                "query_type": ["AAAA"],
                 "action": "predefined",
                 "rcode": "NOERROR"
             ])
-            // Resolve Claude/Auth A records strictly via remote 1.1.1.1 DoH over guard (IPv4-only, zero local DNS leak).
+            // Suppress HTTPS/SVCB for Claude/Auth domains so iOS NSURLSession cannot bypass via ipv6hint/ipv4hint/ECH/h3.
+            dnsRules.append([
+                "domain_suffix": targetDomains,
+                "query_type": ["HTTPS", "SVCB"],
+                "action": "predefined",
+                "rcode": "NOERROR"
+            ])
+            // Claude/Auth A queries use IPv4-only FakeIP (zero local ISP DNS leak, guaranteed fail-closed even after restarts).
+            dnsRules.append([
+                "domain_suffix": targetDomains,
+                "query_type": ["A"],
+                "server": "dns_fakeip"
+            ])
+            // Any non-A record queries for Claude/Auth go strictly via remote 1.1.1.1 DoH over guard.
             dnsRules.append([
                 "domain_suffix": targetDomains,
                 "server": "dns_remote"
@@ -179,45 +223,50 @@ enum TunnelSingBoxConfigGenerator {
         }
 
         var routeRules: [[String: Any]] = [
-            // Hijack DNS port 53 immediately before sniff so domestic DNS queries never wait on protocol sniffing.
+            // Hijack DNS port 53 immediately before sniff so DNS queries never wait on protocol sniffing.
             ["port": [53], "action": "hijack-dns"],
-            // Sniff HTTP/HTTPS/QUIC ports (80/443) with full 300ms budget so OAuth/Claude TLS SNI is never missed,
-            // while non-web domestic ports (Bilibili/Douyin custom protocols) bypass sniff completely.
+            // IPv6 disabled end-to-end: immediately reject EVERY IPv6 packet entering TUN (TCP RST / ICMPv6 unreachable)
+            // so zero IPv6 traffic can ever leak direct over Chinese 5G IPv6 or bypass split rules.
+            ["inbound": ["tun-in"], "ip_version": 6, "action": "reject"],
+            // Sniff HTTP/HTTPS/QUIC ports (80/443) with full 300ms budget so pre-VPN cached IPs & OAuth/Claude TLS SNI
+            // are always caught, while non-web domestic ports bypass sniff completely.
             ["port": [80, 443], "action": "sniff", "timeout": "300ms"],
             ["protocol": "dns", "action": "hijack-dns"],
-            // Local probe inbound ALWAYS routes strictly via proxy for Exit IP Watchdog
+            // Local probe inbound: resolve any hostname to IPv4 via dns_probe BEFORE dialing proxyTag so dual-stack
+            // proxies (e.g. HiNet) ALWAYS exit over IPv4 and never flip to IPv6 during Exit IP Watchdog probes.
+            ["inbound": ["mixed-in"], "action": "resolve", "server": "dns_probe", "strategy": "ipv4_only"],
             ["inbound": ["mixed-in"], "outbound": proxyTag]
         ]
 
         let routeFinal: String
         if settings.globalMode {
-            // Global mode: strictly reject all IPv6 and UDP 443 QUIC across the tunnel.
-            routeRules.append(["ip_version": 6, "action": "reject"])
+            // Global mode: reject UDP 443 QUIC and resolve every domain to an IPv4 literal over guard before dialing.
             routeRules.append(["network": "udp", "port": [443], "action": "reject"])
+            routeRules.append(["action": "resolve", "server": "dns_remote", "strategy": "ipv4_only"])
             routeFinal = "guard"
         } else {
-            // Split mode: reject IPv6 & UDP 443 ONLY for Claude/Auth/Anthropic so domestic apps' IPv6/QUIC CDN goes direct!
-            routeRules.append(["ip_version": 6, "domain_suffix": targetDomains, "action": "reject"])
-            routeRules.append(["ip_cidr": anthropicIpv6Cidrs, "action": "reject"])
+            let guardIpv4Cidrs = ["198.18.0.0/15"] + anthropicIpv4Cidrs
+            // Split mode: reject UDP 443 QUIC for Claude/Auth/FakeIP/Anthropic so TLS falls back cleanly to TCP.
             routeRules.append(["network": "udp", "port": [443], "domain_suffix": targetDomains, "action": "reject"])
-            routeRules.append(["network": "udp", "port": [443], "ip_cidr": anthropicIpv4Cidrs, "action": "reject"])
+            routeRules.append(["network": "udp", "port": [443], "ip_cidr": guardIpv4Cidrs, "action": "reject"])
+            // Resolve Claude/Auth domains to real IPv4 literals via 1.1.1.1 DoH over guard BEFORE handing to proxyTag,
+            // forcing dual-stack remote proxies to egress strictly over IPv4.
+            routeRules.append(["domain_suffix": targetDomains, "action": "resolve", "server": "dns_remote", "strategy": "ipv4_only"])
+            // Route all Claude/Auth domains, FakeIP range, and Anthropic IPv4 ranges strictly through fail-closed guard.
             routeRules.append(["domain_suffix": targetDomains, "outbound": "guard"])
-            routeRules.append(["ip_cidr": anthropicIpv4Cidrs, "outbound": "guard"])
+            routeRules.append(["ip_cidr": guardIpv4Cidrs, "outbound": "guard"])
             routeFinal = "direct"
         }
 
-        var dnsConfig: [String: Any] = [
+        let dnsConfig: [String: Any] = [
             "servers": dnsServers,
             "rules": dnsRules,
             "final": settings.globalMode ? "dns_remote" : "dns_local",
-            "reverse_mapping": true
+            "strategy": "ipv4_only"
         ]
-        if settings.globalMode {
-            dnsConfig["strategy"] = "ipv4_only"
-        }
 
         let root: [String: Any] = [
-            "experimental": ["cache_file": ["enabled": true, "path": cacheURL.path]],
+            "experimental": ["cache_file": ["enabled": true, "path": cacheURL.path, "store_fakeip": true]],
             "log": ["level": "info", "timestamp": false],
             "dns": dnsConfig,
             "inbounds": [
