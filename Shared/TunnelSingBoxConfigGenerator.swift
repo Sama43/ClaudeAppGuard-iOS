@@ -104,14 +104,17 @@ enum TunnelSingBoxConfigGenerator {
     ]
 
     /// Generates a non-TUN probe-only config for isolated single-node speed testing in main app.
-    static func generateStandaloneProbe(node: ProxyNode, corePort: Int) throws -> String {
-        var proxyOutbound = try decodeOutbound(node)
-        proxyOutbound["tag"] = "proxy"
-        proxyOutbound.removeValue(forKey: "domain_strategy")
-        proxyOutbound["domain_resolver"] = [
-            "server": "dns_bootstrap",
-            "strategy": "ipv4_only"
-        ]
+    static func generateStandaloneProbe(node: ProxyNode, frontNode: ProxyNode? = nil, corePort: Int) throws -> String {
+        let chain = try buildOutboundChain(
+            landing: node,
+            frontNode: frontNode,
+            landingTag: "proxy",
+            bootstrapDnsTag: "dns_bootstrap"
+        )
+        var outbounds: [[String: Any]] = [chain.landing]
+        if let front = chain.front {
+            outbounds.append(front)
+        }
 
         let root: [String: Any] = [
             "log": ["level": "info", "timestamp": false],
@@ -126,10 +129,10 @@ enum TunnelSingBoxConfigGenerator {
             "inbounds": [
                 ["type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": corePort]
             ],
-            "outbounds": [proxyOutbound],
+            "outbounds": outbounds,
             "route": [
                 "rules": [
-                    // Resolve hostnames to IPv4 literals through the node so standalone speed tests ALWAYS egress over IPv4.
+                    // Resolve hostnames to IPv4 literals through the landing node so standalone speed tests ALWAYS egress over IPv4.
                     ["inbound": ["mixed-in"], "action": "resolve", "server": "dns_remote", "strategy": "ipv4_only"],
                     ["inbound": ["mixed-in"], "outbound": "proxy"]
                 ],
@@ -143,18 +146,20 @@ enum TunnelSingBoxConfigGenerator {
     /// Generates the iOS PacketTunnel sing-box 1.14.4 config (either Blackhole Kill-Switch or Protected mode).
     static func generateTunnelConfig(
         node: ProxyNode,
+        frontNode: ProxyNode? = nil,
         probePort: Int,
         settings: VpnGuardSettings,
         cacheURL: URL,
         proxyTag: String
     ) throws -> String {
-        var proxyOutbound = try decodeOutbound(node)
-        proxyOutbound["tag"] = proxyTag
-        proxyOutbound.removeValue(forKey: "domain_strategy")
-        proxyOutbound["domain_resolver"] = [
-            "server": "dns_local",
-            "strategy": "ipv4_only"
-        ]
+        let chain = try buildOutboundChain(
+            landing: node,
+            frontNode: frontNode,
+            landingTag: proxyTag,
+            bootstrapDnsTag: "dns_local"
+        )
+        let proxyOutbound = chain.landing
+        let frontOutbound = chain.front
 
         let targetDomains = settings.includeAuthHelperDomains
             ? (claudeDomainSuffixes + authHelperDomainSuffixes)
@@ -278,6 +283,24 @@ enum TunnelSingBoxConfigGenerator {
             "strategy": "ipv4_only"
         ]
 
+        // CRITICAL ANTI-LEAK INVARIANT:
+        // `guard` selector ONLY contains ["sealed", proxyTag (landing)] — `frontOutbound` is NEVER in `guard`,
+        // NEVER in `route.rules`, and NEVER in `route.final`. If front cannot reach landing, connections fail closed
+        // and NEVER fall back to exiting via the front node!
+        var outbounds: [[String: Any]] = [proxyOutbound]
+        if let frontOutbound {
+            outbounds.append(frontOutbound)
+        }
+        outbounds.append(["type": "block", "tag": "sealed"])
+        outbounds.append([
+            "type": "selector",
+            "tag": "guard",
+            "outbounds": ["sealed", proxyTag],
+            "default": "sealed",
+            "interrupt_exist_connections": true
+        ])
+        outbounds.append(["type": "direct", "tag": "direct"])
+
         let root: [String: Any] = [
             "experimental": ["cache_file": ["enabled": true, "path": cacheURL.path, "store_fakeip": true]],
             "log": ["level": "info", "timestamp": false],
@@ -299,13 +322,7 @@ enum TunnelSingBoxConfigGenerator {
                     "listen_port": probePort
                 ]
             ],
-            "outbounds": [
-                proxyOutbound,
-                ["type": "block", "tag": "sealed"],
-                ["type": "selector", "tag": "guard", "outbounds": ["sealed", proxyTag],
-                 "default": "sealed", "interrupt_exist_connections": true],
-                ["type": "direct", "tag": "direct"]
-            ],
+            "outbounds": outbounds,
             "route": [
                 "rules": routeRules,
                 "final": routeFinal,
@@ -314,6 +331,60 @@ enum TunnelSingBoxConfigGenerator {
         ]
 
         return try encodeJson(root)
+    }
+
+    private static func buildOutboundChain(
+        landing: ProxyNode,
+        frontNode: ProxyNode?,
+        landingTag: String,
+        bootstrapDnsTag: String
+    ) throws -> (landing: [String: Any], front: [String: Any]?) {
+        if let requiredFrontId = landing.frontProxyNodeId {
+            guard let resolvedFront = frontNode, resolvedFront.id == requiredFrontId else {
+                throw NSError(domain: "TunnelConfig", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "已绑定前置代理缺失或已删除，已拒绝直连落地节点（零泄露保护）"
+                ])
+            }
+        }
+
+        var landingOutbound = try decodeOutbound(landing)
+        landingOutbound["tag"] = landingTag
+        landingOutbound.removeValue(forKey: "domain_strategy")
+
+        guard let front = frontNode else {
+            landingOutbound.removeValue(forKey: "detour")
+            landingOutbound["domain_resolver"] = [
+                "server": bootstrapDnsTag,
+                "strategy": "ipv4_only"
+            ]
+            return (landingOutbound, nil)
+        }
+
+        guard front.id != landing.id else {
+            throw NSError(domain: "TunnelConfig", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "前置代理不能指向落地节点自身（禁止循环链式代理）"
+            ])
+        }
+        guard front.frontProxyNodeId == nil else {
+            throw NSError(domain: "TunnelConfig", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: "暂不支持多层嵌套前置代理，请选择未绑定前置的节点作为前置代理"
+            ])
+        }
+
+        let frontTag = "front-\(landingTag)"
+        var frontOutbound = try decodeOutbound(front)
+        frontOutbound["tag"] = frontTag
+        frontOutbound.removeValue(forKey: "detour")
+        frontOutbound.removeValue(forKey: "domain_strategy")
+        frontOutbound["domain_resolver"] = [
+            "server": bootstrapDnsTag,
+            "strategy": "ipv4_only"
+        ]
+
+        // Strict one-way detour: landing dials strictly through frontTag; frontTag is never routable directly.
+        landingOutbound["detour"] = frontTag
+        landingOutbound.removeValue(forKey: "domain_resolver")
+        return (landingOutbound, frontOutbound)
     }
 
     private static func decodeOutbound(_ node: ProxyNode) throws -> [String: Any] {

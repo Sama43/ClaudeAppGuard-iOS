@@ -27,6 +27,7 @@ enum SharedConstants {
 /// so PacketTunnel works even when IPA re-signing strips or renames App Group entitlements.
 struct TunnelLaunchPayload: Codable {
     var node: ProxyNode
+    var frontNode: ProxyNode? = nil
     var session: AppIdentitySession?
     var settings: VpnGuardSettings
     var controlToken: String = ""
@@ -61,6 +62,8 @@ struct ProxyNode: Identifiable, Codable, Equatable {
     var rawUri: String = ""
     var singBoxOutboundJson: String
     var subscriptionId: UUID? = nil
+    /// Optional upstream front proxy node ID (前置代理). Strictly dials landing via `detour` with zero fallback.
+    var frontProxyNodeId: UUID? = nil
     var lastLatencyMs: Int? = nil
     var lastExitIp: String? = nil
     var lastExitCountry: String? = nil
@@ -191,6 +194,7 @@ struct TunnelSnapshot: Codable {
     var activeSessionId: UUID? = nil
     var activeSessionName: String? = nil
     var activeNodeName: String? = nil
+    var activeFrontNodeName: String? = nil
     var exitIp: String? = nil
     var exitCountry: String? = nil
     var exitCity: String? = nil

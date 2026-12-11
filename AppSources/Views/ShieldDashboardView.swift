@@ -283,7 +283,12 @@ struct ShieldDashboardView: View {
     private var subtitleText: String {
         switch engine.snapshot.status {
         case .protected:
-            let nodeLine = engine.snapshot.activeNodeName.map { "节点: \($0)\n" } ?? ""
+            let nodeLine: String
+            if let frontName = engine.snapshot.activeFrontNodeName, let nodeName = engine.snapshot.activeNodeName {
+                nodeLine = "链式: \(frontName) → \(nodeName)\n"
+            } else {
+                nodeLine = engine.snapshot.activeNodeName.map { "节点: \($0)\n" } ?? ""
+            }
             let loc = [engine.snapshot.exitCountry, engine.snapshot.exitIp, engine.snapshot.exitCity].compactMap { $0 }.joined(separator: " · ")
             return "\(nodeLine)出口 \(loc) (\(engine.snapshot.latencyMs ?? 0)ms)\n后台每 \(engine.settings.watchdogIntervalSec) 秒持续防封巡检中"
         case .blackholeKillSwitch:

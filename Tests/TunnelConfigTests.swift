@@ -84,5 +84,89 @@ struct TunnelConfigTests {
             && probeRules.first?["action"] as? String == "resolve"
             && probeRules.first?["server"] as? String == "dns_remote"
             && probeRules.first?["strategy"] as? String == "ipv4_only")
+
+        // Chained front-proxy (前置代理 -> 落地节点) strict zero-fallback verification.
+        let frontNode = ProxyNode(name: "SG-Skyline", protocol: .socks5, server: "127.0.0.1", port: 1081,
+            singBoxOutboundJson: #"{"type":"socks","server":"127.0.0.1","server_port":1081,"version":"5"}"#)
+        var landingNode = ProxyNode(name: "TW-Home-SOCKS5", protocol: .socks5, server: "127.0.0.1", port: 1082,
+            singBoxOutboundJson: #"{"type":"socks","server":"127.0.0.1","server_port":1082,"version":"5","username":"u","password":"p"}"#)
+        landingNode.frontProxyNodeId = frontNode.id
+
+        for global in [false, true] {
+            let tag = "proxy-chained-\(global)"
+            let frontTag = "front-\(tag)"
+            let config = try TunnelSingBoxConfigGenerator.generateTunnelConfig(
+                node: landingNode,
+                frontNode: frontNode,
+                probePort: 30002,
+                settings: VpnGuardSettings(globalMode: global),
+                cacheURL: cache,
+                proxyTag: tag
+            )
+            let root = try JSONSerialization.jsonObject(with: Data(config.utf8)) as! [String: Any]
+            let outbounds = root["outbounds"] as! [[String: Any]]
+            let selector = outbounds.first { $0["tag"] as? String == "guard" }!
+            // CRITICAL: guard selector must ONLY contain sealed + landing tag; frontTag must NEVER be selectable!
+            precondition(selector["outbounds"] as? [String] == ["sealed", tag])
+            let landingOut = outbounds.first { $0["tag"] as? String == tag }!
+            precondition(landingOut["detour"] as? String == frontTag)
+            precondition(landingOut["domain_resolver"] == nil && landingOut["domain_strategy"] == nil)
+            let frontOut = outbounds.first { $0["tag"] as? String == frontTag }!
+            precondition(frontOut["detour"] == nil && frontOut["domain_strategy"] == nil)
+            precondition((frontOut["domain_resolver"] as? [String: Any])?["strategy"] as? String == "ipv4_only")
+            let dnsServers = (root["dns"] as! [String: Any])["servers"] as! [[String: Any]]
+            let dnsProbe = dnsServers.first { $0["tag"] as? String == "dns_probe" }!
+            precondition(dnsProbe["detour"] as? String == tag)
+            let route = root["route"] as! [String: Any]
+            precondition(route["final"] as? String != frontTag)
+            let rules = route["rules"] as! [[String: Any]]
+            precondition(!rules.contains { $0["outbound"] as? String == frontTag })
+            try config.write(to: directory.appendingPathComponent("tunnel-chained-\(global).json"), atomically: true, encoding: .utf8)
+        }
+
+        // Chained standalone probe must also route strictly via landing -> detour: front-proxy.
+        let chainedProbe = try TunnelSingBoxConfigGenerator.generateStandaloneProbe(node: landingNode, frontNode: frontNode, corePort: 30003)
+        let chainedProbeRoot = try JSONSerialization.jsonObject(with: Data(chainedProbe.utf8)) as! [String: Any]
+        let chainedProbeOuts = chainedProbeRoot["outbounds"] as! [[String: Any]]
+        let chainedLanding = chainedProbeOuts.first { $0["tag"] as? String == "proxy" }!
+        precondition(chainedLanding["detour"] as? String == "front-proxy" && chainedLanding["domain_resolver"] == nil)
+        let chainedFront = chainedProbeOuts.first { $0["tag"] as? String == "front-proxy" }!
+        precondition(chainedFront["detour"] == nil && (chainedFront["domain_resolver"] as? [String: Any])?["strategy"] as? String == "ipv4_only")
+        let chainedProbeRoute = chainedProbeRoot["route"] as! [String: Any]
+        precondition(chainedProbeRoute["final"] as? String == "proxy")
+        precondition(!(chainedProbeRoute["rules"] as! [[String: Any]]).contains { $0["outbound"] as? String == "front-proxy" })
+
+        // Fail-closed checks: missing front node, self-loop, and nested multi-hop MUST throw.
+        var missingFrontThrew = false
+        do {
+            _ = try TunnelSingBoxConfigGenerator.generateTunnelConfig(
+                node: landingNode, frontNode: nil, probePort: 30004,
+                settings: VpnGuardSettings(), cacheURL: cache, proxyTag: "proxy-missing"
+            )
+        } catch { missingFrontThrew = true }
+        precondition(missingFrontThrew, "Missing front node must fail closed")
+
+        var selfLoopNode = frontNode
+        selfLoopNode.frontProxyNodeId = selfLoopNode.id
+        var selfLoopThrew = false
+        do {
+            _ = try TunnelSingBoxConfigGenerator.generateTunnelConfig(
+                node: selfLoopNode, frontNode: selfLoopNode, probePort: 30005,
+                settings: VpnGuardSettings(), cacheURL: cache, proxyTag: "proxy-loop"
+            )
+        } catch { selfLoopThrew = true }
+        precondition(selfLoopThrew, "Self-loop front node must fail closed")
+
+        var nestedLanding = ProxyNode(name: "Nested", protocol: .socks5, server: "127.0.0.1", port: 1083,
+            singBoxOutboundJson: #"{"type":"socks","server":"127.0.0.1","server_port":1083}"#)
+        nestedLanding.frontProxyNodeId = landingNode.id
+        var nestedThrew = false
+        do {
+            _ = try TunnelSingBoxConfigGenerator.generateTunnelConfig(
+                node: nestedLanding, frontNode: landingNode, probePort: 30006,
+                settings: VpnGuardSettings(), cacheURL: cache, proxyTag: "proxy-nested"
+            )
+        } catch { nestedThrew = true }
+        precondition(nestedThrew, "Nested multi-hop front node must fail closed")
     }
 }

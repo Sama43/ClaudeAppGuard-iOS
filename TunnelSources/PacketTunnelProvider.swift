@@ -38,6 +38,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var probePort = 0
     private var proxyTag = ""
     private var currentNode: ProxyNode?
+    private var currentFrontNode: ProxyNode?
     private var currentSession: AppIdentitySession?
     private var settings = VpnGuardSettings()
     private var snapshot = TunnelSnapshot()
@@ -51,7 +52,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.settings = payload?.settings ?? self.storage.loadSettings()
             self.currentSession = payload?.session
             let nodeId = self.storage.loadActiveNodeId()
-            self.currentNode = payload?.node ?? (try? self.storage.loadCatalog())?.nodes.first { $0.id == nodeId }
+            let catalog = try? self.storage.loadCatalog()
+            self.currentNode = payload?.node ?? catalog?.nodes.first { $0.id == nodeId }
+            if let requiredFrontId = self.currentNode?.frontProxyNodeId {
+                if let pFront = payload?.frontNode, pFront.id == requiredFrontId {
+                    self.currentFrontNode = pFront
+                } else {
+                    self.currentFrontNode = catalog?.nodes.first { $0.id == requiredFrontId }
+                }
+            } else {
+                self.currentFrontNode = nil
+            }
             self.envelope = nil
             self.lastCommand = 0
             self.lastLockDecision = 0
@@ -65,8 +76,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler(self.failure("未找到已选节点，请返回 App 重新选择"))
                 return
             }
+            if node.frontProxyNodeId != nil && self.currentFrontNode == nil {
+                completionHandler(self.failure("已绑定前置代理缺失或已删除，已拒绝直连落地节点"))
+                return
+            }
             self.snapshot = TunnelSnapshot(status: .startingCore, activeSessionId: nil,
-                                          activeSessionName: nil, activeNodeName: node.name)
+                                          activeSessionName: nil, activeNodeName: node.name,
+                                          activeFrontNodeName: self.currentFrontNode?.name)
             self.setTunnelNetworkSettings(self.buildTunnelNetworkSettings()) { error in
                 self.queue.async {
                     guard self.generation == startup else {
@@ -117,8 +133,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // sing-box restores a selector's previous choice before applying its default.
         // Only the sealed tag may match a choice made by a previous core instance.
         proxyTag = "proxy-" + UUID().uuidString
-        let config = try TunnelSingBoxConfigGenerator.generateTunnelConfig(node: node, probePort: probePort,
-            settings: settings, cacheURL: directory.appendingPathComponent("cache.db"), proxyTag: proxyTag)
+        let config = try TunnelSingBoxConfigGenerator.generateTunnelConfig(
+            node: node,
+            frontNode: currentFrontNode,
+            probePort: probePort,
+            settings: settings,
+            cacheURL: directory.appendingPathComponent("cache.db"),
+            proxyTag: proxyTag
+        )
         let error = CorebridgeStartTunnelCore(config, utunFd)
         if !error.isEmpty { throw failure("sing-box 启动失败：\(error)") }
     }
@@ -182,12 +204,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard seal() else { return }
             beginVerification()
         case "reload":
+            let catalog = try? storage.loadCatalog()
             guard let nodeId = storage.loadActiveNodeId() ?? currentNode?.id,
-                  let node = (try? storage.loadCatalog())?.nodes.first(where: { $0.id == nodeId }) else {
+                  let node = catalog?.nodes.first(where: { $0.id == nodeId }) else {
                 lockTraffic("当前节点不存在，已保持黑洞封锁，请重新选择节点", manual: true)
                 return
             }
-            reload(node: node, session: nil, settings: storage.loadSettings())
+            var resolvedFront: ProxyNode? = nil
+            if let frontId = node.frontProxyNodeId {
+                guard let f = catalog?.nodes.first(where: { $0.id == frontId }) else {
+                    lockTraffic("当前前置代理不存在，已保持黑洞封锁防直连落地节点，请重新选择前置代理", manual: true)
+                    return
+                }
+                resolvedFront = f
+            }
+            reload(node: node, frontNode: resolvedFront, session: nil, settings: storage.loadSettings())
         default:
             let activate = cmd.hasPrefix("activate_payload:")
             let prefix = activate ? "activate_payload:" : "reload_payload:"
@@ -198,21 +229,32 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 lastLockDecision = sequence
                 manuallyLocked = false
             }
-            reload(node: payload.node, session: payload.session, settings: payload.settings)
+            reload(node: payload.node, frontNode: payload.frontNode, session: payload.session, settings: payload.settings)
         }
     }
 
-    private func reload(node: ProxyNode, session: AppIdentitySession?, settings newSettings: VpnGuardSettings) {
+    private func reload(node: ProxyNode, frontNode: ProxyNode?, session: AppIdentitySession?, settings newSettings: VpnGuardSettings) {
         invalidateChecks()
         guard seal() else { return }
+        if node.frontProxyNodeId != nil && (frontNode == nil || frontNode?.id != node.frontProxyNodeId) {
+            CorebridgeStopTunnelCore()
+            lockTraffic("已绑定前置代理缺失，已保持黑洞封锁防直连落地节点", manual: true)
+            return
+        }
         let rebuild = currentNode?.singBoxOutboundJson != node.singBoxOutboundJson
-            || settings.globalMode != newSettings.globalMode || settings.includeAuthHelperDomains != newSettings.includeAuthHelperDomains
+            || currentNode?.frontProxyNodeId != node.frontProxyNodeId
+            || currentFrontNode?.id != frontNode?.id
+            || currentFrontNode?.singBoxOutboundJson != frontNode?.singBoxOutboundJson
+            || settings.globalMode != newSettings.globalMode
+            || settings.includeAuthHelperDomains != newSettings.includeAuthHelperDomains
         settings = newSettings
         currentNode = node
+        currentFrontNode = frontNode
         currentSession = session
         snapshot.activeSessionId = session?.id
         snapshot.activeSessionName = session?.name
         snapshot.activeNodeName = node.name
+        snapshot.activeFrontNodeName = frontNode?.name
         if rebuild {
             do { try startSealedCore() }
             catch {
@@ -425,6 +467,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func evaluatePolicyViolation(exitIp: String, countryCode: String) -> String? {
         if IPv4Address(exitIp) == nil {
             return "IPv6 出口黑洞熔断！检测到非 IPv4 出口 (\(exitIp))，已强制封锁防止 IPv6 连接"
+        }
+        if let front = currentFrontNode {
+            let matchesFrontServer = IPv4Address(front.server) != nil && exitIp == front.server
+            let matchesFrontExit = front.lastExitIp.map { !$0.isEmpty && $0 == exitIp } ?? false
+            if matchesFrontServer || matchesFrontExit {
+                return "链式防泄露熔断！出口 IP (\(exitIp)) 与前置代理「\(front.name)」一致，疑似未走落地节点，已强制黑洞封锁"
+            }
         }
         let cc = countryCode.uppercased()
         if settings.blockedCountries.contains(cc) {

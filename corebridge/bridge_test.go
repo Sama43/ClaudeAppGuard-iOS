@@ -15,8 +15,17 @@ import (
 // Replace only the system TUN and mixed listeners so this test needs no VPN entitlement.
 func TestGuardStartsSealedWithExistingCache(t *testing.T) {
 	directory := os.Getenv("GUARD_TEST_CONFIGS")
-	for _, mode := range []string{"false", "true"} {
-		raw, err := os.ReadFile(filepath.Join(directory, "tunnel-"+mode+".json"))
+	cases := []struct {
+		file string
+		tag  string
+	}{
+		{file: "tunnel-false.json", tag: "proxy-false"},
+		{file: "tunnel-true.json", tag: "proxy-true"},
+		{file: "tunnel-chained-false.json", tag: "proxy-chained-false"},
+		{file: "tunnel-chained-true.json", tag: "proxy-chained-true"},
+	}
+	for _, tc := range cases {
+		raw, err := os.ReadFile(filepath.Join(directory, tc.file))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -29,22 +38,22 @@ func TestGuardStartsSealedWithExistingCache(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		selectedTag := "proxy-" + mode
+		selectedTag := tc.tag
 		func() {
 			if err := StartTunnelCore(string(raw), -1); err != "" {
-				t.Fatal(err)
+				t.Fatalf("%s: %s", tc.file, err)
 			}
 			defer StopTunnelCore()
 			group, _ := activeBox.Outbound().Outbound("guard")
 			selected := func() string { return group.(adapter.OutboundGroup).Selected("tcp").Tag() }
 			if selected() != "sealed" || !SelectGuardOutbound(selectedTag) || selected() != selectedTag {
-				t.Fatal("unexpected selector state at startup or activation")
+				t.Fatalf("%s: unexpected selector state at startup or activation", tc.file)
 			}
 			if !SelectGuardOutbound("sealed") || selected() != "sealed" {
-				t.Fatal("guard failed to close")
+				t.Fatalf("%s: guard failed to close", tc.file)
 			}
 			if !SelectGuardOutbound(selectedTag) {
-				t.Fatal("could not persist a previously open selection")
+				t.Fatalf("%s: could not persist a previously open selection", tc.file)
 			}
 		}()
 		if _, err := os.Stat(filepath.Join(directory, "cache.db")); err != nil {

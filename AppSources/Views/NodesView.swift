@@ -154,6 +154,19 @@ struct NodesView: View {
                                     }
                                 }
                                 Text("\(node.server):\(node.port)").font(.caption2).foregroundStyle(VpnTheme.textSecondary).lineLimit(1)
+                                if node.frontProxyNodeId != nil {
+                                    if let front = engine.frontNode(for: node) {
+                                        Label("前置代理: \(front.name) → 落地（零回退）", systemImage: "arrow.triangle.branch")
+                                            .font(.caption2.bold())
+                                            .foregroundStyle(VpnTheme.accentTeal)
+                                            .lineLimit(1)
+                                    } else {
+                                        Label("前置代理已失效（已禁止直连落地，请点右侧滑块重选）", systemImage: "exclamationmark.triangle.fill")
+                                            .font(.caption2.bold())
+                                            .foregroundStyle(VpnTheme.killRed)
+                                            .lineLimit(1)
+                                    }
+                                }
                                 if node.skipsTLSVerification { Text("此节点已关闭 TLS 证书验证").font(.caption2).foregroundStyle(VpnTheme.killRed) }
                                 if let cc = node.lastExitCountry {
                                     Text("出口: \(cc) · \(node.lastExitIp ?? "") · \(node.lastLatencyMs ?? 0)ms").font(.caption2).foregroundStyle(VpnTheme.shieldGreen)
@@ -263,7 +276,7 @@ private struct VpnImportSheet: View {
                         TextField("https://...", text: $subUrl).textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
                 } else {
-                    Section("粘贴节点链接或 Clash YAML") {
+                    Section("粘贴节点链接、SOCKS5 (ip:port:user:pass) 或 Clash YAML") {
                         TextEditor(text: $rawText).frame(minHeight: 160).font(.caption.monospaced())
                     }
                 }
@@ -313,8 +326,12 @@ private struct NodeInspectorSheet: View {
     @State private var probeStatus: (Bool, String)? = nil
     @State private var probing = false
 
+    private var liveNode: ProxyNode {
+        engine.nodes.first(where: { $0.id == node.id }) ?? node
+    }
+
     private var parsedOutbound: [String: Any] {
-        guard let data = node.singBoxOutboundJson.data(using: .utf8),
+        guard let data = liveNode.singBoxOutboundJson.data(using: .utf8),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return [:] }
         return obj
     }
@@ -354,9 +371,9 @@ private struct NodeInspectorSheet: View {
         NavigationStack {
             Form {
                 Section("节点信息") {
-                    LabeledContent("名称", value: node.name)
-                    LabeledContent("协议", value: node.protocol.label)
-                    LabeledContent("地址", value: "\(node.server):\(node.port)")
+                    LabeledContent("名称", value: liveNode.name)
+                    LabeledContent("协议", value: liveNode.protocol.label)
+                    LabeledContent("地址", value: "\(liveNode.server):\(liveNode.port)")
                     if let flow = parsedOutbound["flow"] as? String {
                         LabeledContent("Flow", value: flow)
                     }
@@ -369,6 +386,40 @@ private struct NodeInspectorSheet: View {
                     }
                     if !currentFingerprint.isEmpty {
                         LabeledContent("uTLS 指纹", value: currentFingerprint)
+                    }
+                }
+
+                Section("前置代理 / 链式转发（防直连零回退）") {
+                    if engine.isUsedAsFrontProxy(liveNode.id) {
+                        Text("此节点已被其他落地节点选作前置代理，不支持再嵌套绑定前置代理。")
+                            .font(.caption)
+                            .foregroundStyle(VpnTheme.warnAmber)
+                    } else {
+                        Picker("前置代理节点", selection: Binding<UUID?>(
+                            get: { liveNode.frontProxyNodeId },
+                            set: { engine.setNodeFrontProxy(nodeId: liveNode.id, frontNodeId: $0) }
+                        )) {
+                            Text("无（直接连接此节点）").tag(UUID?.none)
+                            ForEach(engine.eligibleFrontNodes(for: liveNode)) { candidate in
+                                Text("\(candidate.name) (\(candidate.protocol.label))").tag(UUID?.some(candidate.id))
+                            }
+                        }
+
+                        if liveNode.frontProxyNodeId != nil {
+                            if let front = engine.frontNode(for: liveNode) {
+                                Text("当前链路：前置「\(front.name)」→ 落地「\(liveNode.name)」")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(VpnTheme.accentTeal)
+                            } else {
+                                Text("原绑定前置代理已被删除！已禁止直接连接落地节点，请重新选择前置代理或切回「无」。")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(VpnTheme.killRed)
+                            }
+                        }
+
+                        Text("通过 sing-box 严格 detour 链式转发：前置代理连不上落地节点时直接断流并触发黑洞熔断，绝对不会回退走前置代理直接向 Claude 发送请求。")
+                            .font(.caption2)
+                            .foregroundStyle(VpnTheme.textSecondary)
                     }
                 }
 
@@ -394,8 +445,8 @@ private struct NodeInspectorSheet: View {
                 if hasTls && !hasReality {
                     Section("TLS 证书校验") {
                         Toggle("跳过 TLS 证书验证 (skip-cert-verify)", isOn: Binding(
-                            get: { node.skipsTLSVerification },
-                            set: { engine.setNodeSkipTlsVerification(nodeId: node.id, skip: $0) }
+                            get: { liveNode.skipsTLSVerification },
+                            set: { engine.setNodeSkipTlsVerification(nodeId: liveNode.id, skip: $0) }
                         ))
                         .tint(VpnTheme.warnAmber)
                         Text("仅在机场使用自签证书或纯 IP TLS 节点且在 Surge 中开启了 skip-cert-verify 时启用。")
@@ -409,7 +460,7 @@ private struct NodeInspectorSheet: View {
                         probing = true
                         probeStatus = nil
                         Task {
-                            let res = await engine.testNodeIsolated(node)
+                            let res = await engine.testNodeIsolated(liveNode)
                             probeStatus = res.success
                                 ? (true, "通过：\(res.countryCode ?? "?") · \(res.exitIp ?? "-") (\(res.latencyMs ?? 0)ms)")
                                 : (false, res.error ?? "测速失败")
@@ -439,7 +490,7 @@ private struct NodeInspectorSheet: View {
                         .textSelection(.enabled)
                 }
             }
-            .navigationTitle("节点 TLS / 配置诊断")
+            .navigationTitle("节点配置 / 前置代理 / 诊断")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

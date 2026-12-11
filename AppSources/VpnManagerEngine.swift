@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import NetworkExtension
 import UserNotifications
 import Corebridge
@@ -36,6 +37,22 @@ final class VpnManagerEngine: ObservableObject {
     var activeNode: ProxyNode? {
         guard let id = activeNodeId else { return nil }
         return nodes.first { $0.id == id }
+    }
+
+    func frontNode(for node: ProxyNode) -> ProxyNode? {
+        guard let frontId = node.frontProxyNodeId else { return nil }
+        return nodes.first { $0.id == frontId }
+    }
+
+    /// Nodes eligible to be selected as a front/upstream relay for `target`:
+    /// excludes `target` itself and excludes any node that already chains through another front node (prevents cycles).
+    func eligibleFrontNodes(for target: ProxyNode) -> [ProxyNode] {
+        nodes.filter { $0.id != target.id && $0.frontProxyNodeId == nil }
+    }
+
+    /// True if `node` is currently referenced as another node's front proxy.
+    func isUsedAsFrontProxy(_ nodeId: UUID) -> Bool {
+        nodes.contains { $0.frontProxyNodeId == nodeId }
     }
 
     var combinedEvents: [SecurityEvent] {
@@ -281,6 +298,24 @@ final class VpnManagerEngine: ObservableObject {
             return
         }
 
+        let resolvedFront = frontNode(for: node)
+        if node.frontProxyNodeId != nil {
+            guard let front = resolvedFront else {
+                let msg = "落地节点「\(node.name)」绑定的前置代理已删除或缺失，已拒绝直连落地节点，请先重新选择前置代理"
+                lastDisconnectError = msg
+                recordLocalEvent(.critical, tag: "CHAIN", msg)
+                if vpnStatus == .connected { tripBlackholeKillSwitch() }
+                return
+            }
+            if front.id == node.id || front.frontProxyNodeId != nil {
+                let msg = "前置代理「\(front.name)」存在循环或嵌套链式配置，已拒绝启动"
+                lastDisconnectError = msg
+                recordLocalEvent(.critical, tag: "CHAIN", msg)
+                if vpnStatus == .connected { tripBlackholeKillSwitch() }
+                return
+            }
+        }
+
         let switchedToDifferentNode = activeNodeId != nil && activeNodeId != node.id
         if switchedToDifferentNode && settings.lockExitIp {
             var nextSettings = settings
@@ -298,12 +333,14 @@ final class VpnManagerEngine: ObservableObject {
         activeNodeId = node.id
         storage.saveActiveNodeId(node.id)
 
+        let chainLabel = resolvedFront.map { "前置「\($0.name)」→ 落地「\(node.name)」" } ?? "「\(node.name)」"
+
         if vpnStatus == .connected {
-            let livePayload = TunnelLaunchPayload(node: node, session: nil, settings: settings, controlToken: currentControlToken)
+            let livePayload = TunnelLaunchPayload(node: node, frontNode: resolvedFront, session: nil, settings: settings, controlToken: currentControlToken)
             if let liveData = try? JSONEncoder().encode(livePayload) {
-                persistLiveConfiguration(payloadData: liveData, server: node.server)
+                persistLiveConfiguration(payloadData: liveData, server: resolvedFront?.server ?? node.server)
                 sendTunnelCommand("activate_payload:" + liveData.base64EncodedString())
-                recordLocalEvent(.info, tag: "VPN", "正在黑洞保护下切换节点 -> 「\(node.name)」")
+                recordLocalEvent(.info, tag: "VPN", "正在黑洞保护下切换节点 -> \(chainLabel)")
             }
             return
         }
@@ -317,7 +354,7 @@ final class VpnManagerEngine: ObservableObject {
         snapshotETag = nil
         lastAppliedSnapshotRevision = 0
         currentControlToken = freshToken
-        let payload = TunnelLaunchPayload(node: node, session: nil, settings: settings, controlToken: freshToken)
+        let payload = TunnelLaunchPayload(node: node, frontNode: resolvedFront, session: nil, settings: settings, controlToken: freshToken)
         guard let payloadData = try? JSONEncoder().encode(payload) else {
             recordLocalEvent(.critical, tag: "VPN", "编码隧道配置失败")
             return
@@ -337,18 +374,19 @@ final class VpnManagerEngine: ObservableObject {
         snapshot.activeSessionId = nil
         snapshot.activeSessionName = nil
         snapshot.activeNodeName = node.name
+        snapshot.activeFrontNodeName = resolvedFront?.name
         snapshot.killSwitchReason = nil
 
         let proto = (mgr.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
         proto.providerBundleIdentifier = resolvedExtensionId
-        proto.serverAddress = node.server
+        proto.serverAddress = resolvedFront?.server ?? node.server
         proto.providerConfiguration = ["payload": payloadData]
         mgr.protocolConfiguration = proto
         mgr.localizedDescription = "ClaudeAppGuard 官方客户端隔离"
         mgr.isEnabled = true
         applyOnDemandConfig(to: mgr, enabled: settings.enableOnDemand)
 
-        recordLocalEvent(.info, tag: "VPN", "准备拉起扩展 [\(resolvedExtensionId)] -> 节点 \(node.name) (OnDemand=\(settings.enableOnDemand ? "开" : "关"), AppGroup=\(appGroupAvailable ? "可用" : "降级IPC+环回直传"))")
+        recordLocalEvent(.info, tag: "VPN", "准备拉起扩展 [\(resolvedExtensionId)] -> \(chainLabel) (OnDemand=\(settings.enableOnDemand ? "开" : "关"), AppGroup=\(appGroupAvailable ? "可用" : "降级IPC+环回直传"))")
 
         mgr.saveToPreferences { [weak self] err in
             Task { @MainActor [weak self] in
@@ -491,11 +529,21 @@ final class VpnManagerEngine: ObservableObject {
 
     private func pushCurrentPayloadToRunningTunnel() {
         guard vpnStatus == .connected,
-              let node = activeNode,
-              let data = try? JSONEncoder().encode(TunnelLaunchPayload(node: node, session: nil, settings: settings, controlToken: currentControlToken)) else {
+              let node = activeNode else {
             return
         }
-        persistLiveConfiguration(payloadData: data, server: node.server)
+        let resolvedFront = frontNode(for: node)
+        if node.frontProxyNodeId != nil && resolvedFront == nil {
+            tripBlackholeKillSwitch()
+            recordLocalEvent(.critical, tag: "CHAIN", "当前节点绑定的前置代理已缺失，已触发黑洞封锁防直连落地节点")
+            return
+        }
+        guard let data = try? JSONEncoder().encode(
+            TunnelLaunchPayload(node: node, frontNode: resolvedFront, session: nil, settings: settings, controlToken: currentControlToken)
+        ) else {
+            return
+        }
+        persistLiveConfiguration(payloadData: data, server: resolvedFront?.server ?? node.server)
         sendReloadPayload(data)
     }
 
@@ -595,6 +643,7 @@ final class VpnManagerEngine: ObservableObject {
         let tagged = SubscriptionNodeMerge.merge(batch.nodes, with: existingNodes, subscriptionId: profile.id)
         let removedNodeIds = Set(existingNodes.map(\.id)).subtracting(tagged.map(\.id))
         let activeRemoved = activeNodeId.map { removedNodeIds.contains($0) } ?? false
+        let frontRemoved = activeNode?.frontProxyNodeId.map { removedNodeIds.contains($0) } ?? false
         var updated = profile
         if updated.name == "机场订阅", let s = meta.suggestedName, !s.isEmpty { updated.name = s }
         updated.lastUpdated = Date()
@@ -615,15 +664,22 @@ final class VpnManagerEngine: ObservableObject {
             activeNodeId = nil
             storage.saveActiveNodeId(nil)
             recordLocalEvent(.warn, tag: "SUB", "订阅更新后原守护节点已不存在，已保持黑洞封锁防直连，请重新选择节点")
+        } else if frontRemoved {
+            tripBlackholeKillSwitch()
+            recordLocalEvent(.critical, tag: "CHAIN", "订阅更新后原前置代理已不存在，已保持黑洞封锁防直连落地节点，请重新选择前置代理")
         }
         return (updated, tagged.count)
     }
 
     func deleteSubscription(_ subId: UUID) {
-        if let activeId = activeNodeId, nodes.contains(where: { $0.subscriptionId == subId && $0.id == activeId }) {
+        let subNodeIds = Set(nodes.filter { $0.subscriptionId == subId }.map(\.id))
+        if let activeId = activeNodeId, subNodeIds.contains(activeId) {
             tripBlackholeKillSwitch()
             activeNodeId = nil
             storage.saveActiveNodeId(nil)
+        } else if let frontId = activeNode?.frontProxyNodeId, subNodeIds.contains(frontId) {
+            tripBlackholeKillSwitch()
+            recordLocalEvent(.critical, tag: "CHAIN", "删除订阅移除了当前前置代理，已触发黑洞封锁防直连落地节点")
         }
         do {
             try commitCatalog(nodes: nodes.filter { $0.subscriptionId != subId }, subscriptions: subscriptions.filter { $0.id != subId })
@@ -635,10 +691,46 @@ final class VpnManagerEngine: ObservableObject {
             tripBlackholeKillSwitch()
             activeNodeId = nil
             storage.saveActiveNodeId(nil)
+        } else if activeNode?.frontProxyNodeId == nodeId {
+            tripBlackholeKillSwitch()
+            recordLocalEvent(.critical, tag: "CHAIN", "当前落地节点绑定的前置代理已被删除，已触发黑洞封锁防直连落地节点")
         }
         do {
             try commitCatalog(nodes: nodes.filter { $0.id != nodeId }, subscriptions: subscriptions)
         } catch { recordLocalEvent(.critical, tag: "STORAGE", error.localizedDescription) }
+    }
+
+    func setNodeFrontProxy(nodeId: UUID, frontNodeId: UUID?) {
+        guard let idx = nodes.firstIndex(where: { $0.id == nodeId }) else { return }
+        if let frontNodeId {
+            guard frontNodeId != nodeId else {
+                recordLocalEvent(.warn, tag: "CHAIN", "前置代理不能指向节点自身")
+                return
+            }
+            guard !isUsedAsFrontProxy(nodeId) else {
+                recordLocalEvent(.warn, tag: "CHAIN", "该节点已被其他节点选作前置代理，不支持多层嵌套链式转发")
+                return
+            }
+            guard let front = nodes.first(where: { $0.id == frontNodeId }), front.frontProxyNodeId == nil else {
+                recordLocalEvent(.warn, tag: "CHAIN", "所选前置代理无效或本身已绑定前置代理")
+                return
+            }
+        }
+        var updated = nodes
+        updated[idx].frontProxyNodeId = frontNodeId
+        do {
+            try commitCatalog(nodes: updated, subscriptions: subscriptions)
+            if let frontNodeId, let front = updated.first(where: { $0.id == frontNodeId }) {
+                recordLocalEvent(.info, tag: "CHAIN", "已为「\(updated[idx].name)」绑定前置代理「\(front.name)」（严格 detour 零回退）")
+            } else {
+                recordLocalEvent(.info, tag: "CHAIN", "已解除「\(updated[idx].name)」的前置代理绑定")
+            }
+            if activeNodeId == nodeId && vpnStatus == .connected {
+                pushCurrentPayloadToRunningTunnel()
+            }
+        } catch {
+            recordLocalEvent(.critical, tag: "STORAGE", error.localizedDescription)
+        }
     }
 
     func setNodeSkipTlsVerification(nodeId: UUID, skip: Bool) {
@@ -659,7 +751,7 @@ final class VpnManagerEngine: ObservableObject {
         do {
             try commitCatalog(nodes: updated, subscriptions: subscriptions)
             recordLocalEvent(.warn, tag: "NODES", "已\(skip ? "开启" : "关闭")「\(updated[idx].name)」跳过 TLS 证书验证")
-            if activeNodeId == nodeId && vpnStatus == .connected {
+            if (activeNodeId == nodeId || activeNode?.frontProxyNodeId == nodeId) && vpnStatus == .connected {
                 pushCurrentPayloadToRunningTunnel()
             }
         } catch {
@@ -688,7 +780,7 @@ final class VpnManagerEngine: ObservableObject {
             try commitCatalog(nodes: updated, subscriptions: subscriptions)
             let label = clean.isEmpty ? (isReality ? "chrome" : "默认") : clean
             recordLocalEvent(.info, tag: "NODES", "已将「\(updated[idx].name)」uTLS 指纹切换为 \(label)")
-            if activeNodeId == nodeId && vpnStatus == .connected {
+            if (activeNodeId == nodeId || activeNode?.frontProxyNodeId == nodeId) && vpnStatus == .connected {
                 pushCurrentPayloadToRunningTunnel()
             }
         } catch {
@@ -700,12 +792,19 @@ final class VpnManagerEngine: ObservableObject {
         if vpnStatus == .connected && settings.globalMode && snapshot.status == .blackholeKillSwitch {
             return ExitCheckResult(success: false, error: "当前处于「全局黑洞熔断」状态，已拦截整机出口；请先关闭全局模式或停止 VPN 后再测速")
         }
+        let resolvedFront = frontNode(for: node)
+        if node.frontProxyNodeId != nil && resolvedFront == nil {
+            return ExitCheckResult(success: false, error: "已绑定的前置代理已删除或缺失，已拒绝直连落地节点测速")
+        }
         guard runningNodeTests < 3 else { return ExitCheckResult(success: false, error: "已有 3 个测速任务，请稍后再试") }
         runningNodeTests += 1
         defer { runningNodeTests -= 1 }
         guard let port = try? LoopbackPort.allocate() else { return ExitCheckResult(success: false, error: "无法分配本地测速端口") }
-        guard let cfg = try? TunnelSingBoxConfigGenerator.generateStandaloneProbe(node: node, corePort: port) else {
-            return ExitCheckResult(success: false, error: "节点配置生成失败")
+        let cfg: String
+        do {
+            cfg = try TunnelSingBoxConfigGenerator.generateStandaloneProbe(node: node, frontNode: resolvedFront, corePort: port)
+        } catch {
+            return ExitCheckResult(success: false, error: error.localizedDescription)
         }
         let resp: String = await Task.detached(priority: .userInitiated) {
             CorebridgeStartTempCore(cfg)
@@ -722,6 +821,16 @@ final class VpnManagerEngine: ObservableObject {
             CorebridgeStopTempCore(handle)
             return logs
         }.value
+        if check.success, let front = resolvedFront, let ip = check.exitIp {
+            let matchesFrontServer = IPv4Address(front.server) != nil && ip == front.server
+            let matchesFrontExit = front.lastExitIp.map { !$0.isEmpty && $0 == ip } ?? false
+            if matchesFrontServer || matchesFrontExit {
+                return ExitCheckResult(
+                    success: false,
+                    error: "链式防泄露拦截：测速出口 IP (\(ip)) 与前置代理「\(front.name)」一致，未通过落地节点出口！"
+                )
+            }
+        }
         if !check.success {
             let diagLine = Self.extractCoreErrorHint(from: rawCoreLogs)
             if let diagLine {

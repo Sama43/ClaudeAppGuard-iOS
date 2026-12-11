@@ -16,6 +16,9 @@ struct SecurityView: View {
                     row("隧道模式", engine.settings.globalMode ? "全局代理 + 全局黑洞" : "仅隔离 Claude / Duet 域名（国内直连）", true)
                     row("防杀后台常驻", engine.settings.enableOnDemand ? "已开启 (iOS On-Demand)" : "已关闭", engine.settings.enableOnDemand)
                     row("DNS / IPv6 防护", "全程禁 IPv6 (FakeIP IPv4 + DoH 强制 IPv4 出口)", true)
+                    if let frontName = engine.snapshot.activeFrontNodeName, let landingName = engine.snapshot.activeNodeName {
+                        row("前置链式代理", "\(frontName) → \(landingName) (零回退)", true)
+                    }
                     row("当前出口", [engine.snapshot.exitCountry, engine.snapshot.exitIp, engine.snapshot.exitCity].compactMap { $0 }.joined(separator: " · ").nonEmpty ?? "未校验", engine.snapshot.exitIp != nil)
 
                     if let err = engine.lastDisconnectError, !err.isEmpty {

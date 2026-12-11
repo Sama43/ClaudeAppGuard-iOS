@@ -60,6 +60,7 @@ enum SubscriptionNodeMerge {
     private static func restoreMetadata(from previous: ProxyNode, to node: inout ProxyNode) {
         node.id = previous.id
         node.createdAt = previous.createdAt
+        node.frontProxyNodeId = previous.frontProxyNodeId
         node.lastLatencyMs = previous.lastLatencyMs
         node.lastExitIp = previous.lastExitIp
         node.lastExitCountry = previous.lastExitCountry

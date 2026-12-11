@@ -9,7 +9,9 @@ struct SubscriptionNodeMergeTests {
         let rotated = #"{"type":"socks","tag":"proxy","server":"example.com","server_port":1080,"password":"new"}"#
 
         var primary = node("Primary", outbound: outbound)
+        let boundFrontId = UUID()
         primary.createdAt = Date(timeIntervalSince1970: 100)
+        primary.frontProxyNodeId = boundFrontId
         primary.lastLatencyMs = 42
         primary.lastExitIp = "192.0.2.1"
         primary.lastExitCountry = "US"
@@ -24,6 +26,7 @@ struct SubscriptionNodeMergeTests {
         precondition(updated.map(\.name) == ["Renamed", "Primary"], "Keep subscription order and current names")
         precondition(updated.allSatisfy { $0.subscriptionId == subscriptionId }, "Tag every incoming node")
         precondition(updated[1].createdAt == primary.createdAt, "Keep original import time")
+        precondition(updated[1].frontProxyNodeId == boundFrontId, "Keep bound front proxy across subscription refresh")
         precondition(updated[1].lastLatencyMs == 42, "Keep previous latency")
         precondition(updated[1].lastExitIp == primary.lastExitIp, "Keep previous IP")
         precondition(updated[1].lastExitCountry == primary.lastExitCountry, "Keep previous country")

@@ -51,6 +51,9 @@ enum NodeUriParser {
     static func parseSingleUri(_ uriString: String) throws -> ProxyNode {
         let trimmed = uriString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let schemeRange = trimmed.range(of: "://") else {
+            if let plainSocks = tryParsePlainSocks5Line(trimmed) {
+                return plainSocks
+            }
             throw err("无效的链接格式")
         }
         let scheme = trimmed[..<schemeRange.lowerBound].lowercased()
@@ -385,13 +388,53 @@ enum NodeUriParser {
         return ProxyNode(name: name, protocol: .anytls, server: host, port: port, rawUri: raw, singBoxOutboundJson: toJson(outbound))
     }
 
+    /// Supports residential SOCKS5 raw lines: `host:port:user:pass` or `host:port:user:pass#name`.
+    private static func tryParsePlainSocks5Line(_ raw: String) -> ProxyNode? {
+        guard !raw.contains(" "), !raw.contains("/") else { return nil }
+        let fragSplit = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+        let mainPart = String(fragSplit[0])
+        let customName = fragSplit.count > 1 ? String(fragSplit[1]).removingPercentEncoding?.nilIfEmpty ?? String(fragSplit[1]).nilIfEmpty : nil
+        let parts = mainPart.split(separator: ":", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
+        guard parts.count == 4,
+              let port = Int(parts[1]), (1...65535).contains(port),
+              !parts[0].isEmpty, parts[0].contains("."), !parts[2].isEmpty else {
+            return nil
+        }
+        let host = parts[0]
+        let username = parts[2]
+        let password = parts[3]
+        var outbound: [String: Any] = [
+            "type": "socks",
+            "tag": "proxy",
+            "server": host,
+            "server_port": port,
+            "version": "5",
+            "username": username
+        ]
+        if !password.isEmpty { outbound["password"] = password }
+        return ProxyNode(name: customName ?? "SOCKS5-\(host):\(port)", protocol: .socks5, server: host, port: port, rawUri: raw, singBoxOutboundJson: toJson(outbound))
+    }
+
     private static func parseSocks5(_ raw: String) throws -> ProxyNode {
-        let (compsOpt, fragmentName) = splitUriAndFragment(raw)
+        // Support full Base64 Shadowrocket/v2rayN format: socks://BASE64(user:pass@host:port)#name
+        let fragSplit = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+        let mainUri = String(fragSplit[0])
+        let fragmentName = fragSplit.count > 1 ? (String(fragSplit[1]).removingPercentEncoding?.nilIfEmpty ?? String(fragSplit[1]).nilIfEmpty) : nil
+        if let schemeEnd = mainUri.range(of: "://") {
+            let body = String(mainUri[schemeEnd.upperBound...])
+            if !body.contains("@") && !body.contains(":"),
+               let decoded = decodeBase64(body), decoded.contains(":") {
+                let rebuilt = "socks5://\(decoded)" + (fragmentName.map { "#\($0)" } ?? "")
+                return try parseSocks5(rebuilt)
+            }
+        }
+
+        let (compsOpt, parsedFragment) = splitUriAndFragment(raw)
         guard let comps = compsOpt, let host = comps.host?.nilIfEmpty else {
             throw err("SOCKS5 缺少服务器")
         }
         let port = comps.port ?? 1080
-        let name = fragmentName ?? "SOCKS5-\(host):\(port)"
+        let name = parsedFragment ?? fragmentName ?? "SOCKS5-\(host):\(port)"
         var outbound: [String: Any] = [
             "type": "socks",
             "tag": "proxy",
@@ -399,8 +442,19 @@ enum NodeUriParser {
             "server_port": port,
             "version": "5"
         ]
-        if let u = comps.user?.removingPercentEncoding, !u.isEmpty { outbound["username"] = u }
-        if let p = comps.password?.removingPercentEncoding, !p.isEmpty { outbound["password"] = p }
+        var username = comps.user?.removingPercentEncoding
+        var password = comps.password?.removingPercentEncoding
+        // Support Shadowrocket `socks://BASE64(user:pass)@host:port` where user holds base64(u:p) and password is nil.
+        if let u = username, !u.isEmpty, (password == nil || password?.isEmpty == true),
+           let decoded = decodeBase64(u), decoded.contains(":") {
+            let up = decoded.split(separator: ":", maxSplits: 1)
+            if up.count == 2 {
+                username = String(up[0])
+                password = String(up[1])
+            }
+        }
+        if let u = username, !u.isEmpty { outbound["username"] = u }
+        if let p = password, !p.isEmpty { outbound["password"] = p }
         return ProxyNode(name: name, protocol: .socks5, server: host, port: port, rawUri: raw, singBoxOutboundJson: toJson(outbound))
     }
 
