@@ -7,6 +7,9 @@ on:
     paths-ignore: [ "**/*.md" ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 concurrency:
   group: build-ipa-${{ github.ref }}
   cancel-in-progress: true
@@ -188,3 +191,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ env.IPA_NAME }}
+          generate_release_notes: true
