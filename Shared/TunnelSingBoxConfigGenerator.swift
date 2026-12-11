@@ -17,26 +17,39 @@ import Foundation
 enum TunnelSingBoxConfigGenerator {
 
     static let claudeDomainSuffixes: [String] = [
+        // Official Claude & Claude Duet (iOS com.anthropic.aibo / duet.claude.ai / claude.ai/duet)
         "claude.ai",
         "anthropic.com",
         "anthropic.ai",
         "anthropic.dev",
+        "anthropicusercontent.com",
         "claude.com",
         "claude.site",
         "claudecode.com",
+        "claudeduet.com",
+        "claudeduet.ai",
         "claude.gg",
         "claude-assets.com",
         "claudeusercontent.com",
         "claudemcpclient.com",
+        // Voice mode & real-time audio/streaming
+        "livekit.cloud",
+        "livekit.io",
+        "elevenlabs.io",
+        // Cloudflare / bot protection
         "cloudflare.com",
         "cloudflare-ech.com",
         "challenges.cloudflare.com",
         "cloudflareinsights.com",
         "arkoselabs.com",
         "hcaptcha.com",
+        // Feature flags, telemetry, billing & auth
         "statsig.com",
         "statsigapi.net",
+        "statsigcdn.com",
         "featuregates.org",
+        "featureassets.org",
+        "prodregistryv2.org",
         "intercom.io",
         "intercomcdn.com",
         "sentry.io",

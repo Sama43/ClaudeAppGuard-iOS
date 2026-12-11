@@ -25,6 +25,9 @@
     <key>LSApplicationQueriesSchemes</key>
     <array>
         <string>claude</string>
+        <string>claude-duet</string>
+        <string>claudeduet</string>
+        <string>aibo</string>
     </array>
     <key>UIApplicationSceneManifest</key>
     <dict>

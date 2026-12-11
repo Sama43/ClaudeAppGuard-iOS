@@ -163,7 +163,7 @@ struct NodesView: View {
                                         engine.connectNodeShortcut(node.id)
                                         selectedTab = 0
                                     } label: {
-                                        Text(isProtected ? "当前守护节点" : "以此节点隔离官方 Claude")
+                                        Text(isProtected ? "当前守护节点" : "以此节点隔离 Claude / Duet")
                                             .font(.caption.bold()).frame(maxWidth: .infinity).padding(.vertical, 7)
                                             .background(isProtected ? VpnTheme.shieldGreen : VpnTheme.accentTeal).foregroundStyle(VpnTheme.bgDark).clipShape(RoundedRectangle(cornerRadius: 8))
                                     }

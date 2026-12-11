@@ -261,7 +261,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if wasProtected {
             let ticket = generation
             let targetProxy = proxyTag
-            recordEvent(.info, tag: "FLUSH", "已瞬间强制切断官方 Claude 全部前台/后台连接，正在恢复隔离守护...")
+            recordEvent(.info, tag: "FLUSH", "已瞬间强制切断 Claude / Duet 全部前台/后台连接，正在恢复隔离守护...")
             queue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
                 guard let self, self.generation == ticket, !self.manuallyLocked, !self.offline,
                       self.snapshot.status == .protected, self.proxyTag == targetProxy else { return }
@@ -269,10 +269,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     self.lockTraffic("切断连接后恢复出口失败，请重新校验", manual: true)
                     return
                 }
-                self.recordEvent(.success, tag: "FLUSH", "官方 Claude 后台连接已清零，隔离守护已恢复")
+                self.recordEvent(.success, tag: "FLUSH", "Claude / Duet 后台连接已清零，隔离守护已恢复")
             }
         } else {
-            recordEvent(.info, tag: "FLUSH", "官方 Claude 全部后台连接已处于黑洞封锁清零状态")
+            recordEvent(.info, tag: "FLUSH", "Claude / Duet 全部后台连接已处于黑洞封锁清零状态")
         }
     }
 
@@ -428,7 +428,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         let cc = countryCode.uppercased()
         if settings.blockedCountries.contains(cc) {
-            return "高危地区黑洞熔断！出口位于禁止地区 [\(cc)] (\(exitIp))，已封锁官方 Claude"
+            return "高危地区黑洞熔断！出口位于禁止地区 [\(cc)] (\(exitIp))，已封锁 Claude / Duet"
         }
         if !settings.allowedCountries.isEmpty && !settings.allowedCountries.contains(cc) {
             return "地区白名单黑洞熔断！出口 [\(cc)] 不在允许列表内"

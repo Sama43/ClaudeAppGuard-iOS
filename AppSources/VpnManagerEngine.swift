@@ -440,13 +440,13 @@ final class VpnManagerEngine: ObservableObject {
     /// Note: iOS sandbox prevents any third-party app from removing another app's process card from the multitasking switcher.
     func flushClaudeBackgroundConnections() {
         guard vpnStatus == .connected else {
-            flushStatusBanner = (false, "隔离 VPN 未运行：无法通过内核切断连接。如需退出后台，请上滑多任务划掉官方 Claude。")
-            recordLocalEvent(.warn, tag: "FLUSH", "VPN 未连接，无法执行内核级 Claude 后台断连")
+            flushStatusBanner = (false, "隔离 VPN 未运行：无法通过内核切断连接。如需退出后台，请上滑多任务划掉官方 Claude 与 Claude Duet。")
+            recordLocalEvent(.warn, tag: "FLUSH", "VPN 未连接，无法执行内核级 Claude / Duet 后台断连")
             return
         }
         sendTunnelCommand("flush_claude_connections")
-        flushStatusBanner = (true, "已强制切断官方 Claude 全部前台/后台长连接（注：iOS 系统限制无法自动划掉多任务卡片）")
-        recordLocalEvent(.info, tag: "FLUSH", "已向内核发送一键切断官方 Claude 后台连接指令")
+        flushStatusBanner = (true, "已强制切断官方 Claude 与 Claude Duet 全部前台/后台长连接（注：iOS 系统限制无法自动划掉多任务卡片）")
+        recordLocalEvent(.info, tag: "FLUSH", "已向内核发送一键切断 Claude / Duet 后台连接指令")
     }
 
     func reverifyAndRecover() {
