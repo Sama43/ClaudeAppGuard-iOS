@@ -24,7 +24,9 @@ enum TunnelSingBoxConfigGenerator {
         "anthropic.dev",
         "anthropicusercontent.com",
         "claude.com",
+        "claude.dev",
         "claude.site",
+        "clau.de",
         "claudecode.com",
         "claudeduet.com",
         "claudeduet.ai",
@@ -43,6 +45,9 @@ enum TunnelSingBoxConfigGenerator {
         "cloudflareinsights.com",
         "arkoselabs.com",
         "hcaptcha.com",
+        // Anti-fraud / risk scoring (Sift Science — MUST NEVER direct-connect from CN!)
+        "siftscience.com",
+        "sift.com",
         // Feature flags, telemetry, billing & auth
         "statsig.com",
         "statsigapi.net",
@@ -54,6 +59,15 @@ enum TunnelSingBoxConfigGenerator {
         "intercomcdn.com",
         "sentry.io",
         "datadoghq.com",
+        "datadoghq.eu",
+        "ddog-gov.com",
+        "browser-intake-datadoghq.com",
+        "browser-intake-us3-datadoghq.com",
+        "browser-intake-us5-datadoghq.com",
+        "browser-intake-ap1-datadoghq.com",
+        "browser-intake-ap2-datadoghq.com",
+        "browser-intake-datadoghq.eu",
+        "browser-intake-ddog-gov.com",
         "segment.io",
         "segment.com",
         "launchdarkly.com",
@@ -68,6 +82,18 @@ enum TunnelSingBoxConfigGenerator {
     /// Anthropic AS399358 IP ranges so even pre-VPN cached DNS or SNI-less traffic never goes direct.
     static let anthropicIpv4Cidrs: [String] = [
         "160.79.104.0/21"
+    ]
+    /// Google Cloud (AS396982 / GOOGL-2) IPv4 blocks used by Anthropic / Claude Duet raw-IP WebRTC STUN/TURN
+    /// voice servers (e.g. 34.186.249.240:3478 & :443) and GCP telemetry/fraud endpoints.
+    /// Zero Chinese domestic apps host on these GCP ranges, so split-mode domestic traffic stays unaffected.
+    static let claudeGcpVoiceIpv4Cidrs: [String] = [
+        "34.0.0.0/9",
+        "34.128.0.0/10",
+        "35.184.0.0/13",
+        "35.192.0.0/12",
+        "35.208.0.0/12",
+        "35.224.0.0/12",
+        "35.240.0.0/13"
     ]
     static let anthropicIpv6Cidrs: [String] = [
         "2607:6bc0::/48"
@@ -263,8 +289,8 @@ enum TunnelSingBoxConfigGenerator {
             routeRules.append(["action": "resolve", "server": "dns_remote", "strategy": "ipv4_only"])
             routeFinal = "guard"
         } else {
-            let guardIpv4Cidrs = ["198.18.0.0/15"] + anthropicIpv4Cidrs
-            // Split mode: reject UDP 443 QUIC for Claude/Auth/FakeIP/Anthropic so TLS falls back cleanly to TCP.
+            let guardIpv4Cidrs = ["198.18.0.0/15"] + anthropicIpv4Cidrs + claudeGcpVoiceIpv4Cidrs
+            // Split mode: reject UDP 443 QUIC for Claude/Auth/FakeIP/Anthropic/GCP so TLS/TURN falls back cleanly to TCP.
             routeRules.append(["network": "udp", "port": [443], "domain_suffix": targetDomains, "action": "reject"])
             routeRules.append(["network": "udp", "port": [443], "ip_cidr": guardIpv4Cidrs, "action": "reject"])
             // Resolve Claude/Auth domains to real IPv4 literals via 1.1.1.1 DoH over guard BEFORE handing to proxyTag,

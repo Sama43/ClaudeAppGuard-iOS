@@ -63,11 +63,18 @@ struct TunnelConfigTests {
                 let guardRoute = rules.firstIndex { $0["domain_suffix"] != nil && $0["outbound"] as? String == "guard" }!
                 precondition(guardResolve < guardRoute && rules[guardResolve]["domain_suffix"] != nil)
                 let guardedDomains = rules[guardRoute]["domain_suffix"] as! [String]
-                for required in ["claude.ai", "claude.com", "anthropic.com", "claudeduet.com", "claudeduet.ai", "statsigcdn.com", "livekit.cloud", "livekit.io"] {
+                for required in ["claude.ai", "claude.com", "anthropic.com", "claudeduet.com", "claudeduet.ai", "statsigcdn.com", "livekit.cloud", "livekit.io", "siftscience.com", "sift.com", "browser-intake-us5-datadoghq.com"] {
                     precondition(guardedDomains.contains(required))
                 }
                 precondition(rules.contains { $0["network"] as? String == "udp" && ($0["port"] as? [Int]) == [443] && ($0["ip_cidr"] as? [String])?.contains("198.18.0.0/15") == true && $0["action"] as? String == "reject" })
-                precondition(rules.contains { ($0["ip_cidr"] as? [String])?.contains("198.18.0.0/15") == true && ($0["ip_cidr"] as? [String])?.contains("160.79.104.0/21") == true && $0["outbound"] as? String == "guard" })
+                precondition(rules.contains {
+                    let cidrs = $0["ip_cidr"] as? [String]
+                    return cidrs?.contains("198.18.0.0/15") == true
+                        && cidrs?.contains("160.79.104.0/21") == true
+                        && cidrs?.contains("34.128.0.0/10") == true
+                        && cidrs?.contains("34.0.0.0/9") == true
+                        && $0["outbound"] as? String == "guard"
+                })
             }
             try config.write(to: directory.appendingPathComponent("tunnel-\(global).json"), atomically: true, encoding: .utf8)
         }
