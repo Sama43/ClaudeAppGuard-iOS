@@ -12,6 +12,18 @@ private func isVpnRiskyName(_ name: String) -> Bool {
     return vpnRiskyKeywords.contains { low.contains($0) }
 }
 
+private enum FrontProxyPickerTarget: Identifiable {
+    case node(UUID)
+    case subscription(UUID)
+
+    var id: String {
+        switch self {
+        case .node(let id): return "node-\(id.uuidString)"
+        case .subscription(let id): return "sub-\(id.uuidString)"
+        }
+    }
+}
+
 struct NodesView: View {
     @ObservedObject var engine: VpnManagerEngine
     @Binding var selectedTab: Int
@@ -26,6 +38,7 @@ struct NodesView: View {
     @State private var testingIds: Set<UUID> = []
     @State private var refreshingSubs: Set<UUID> = []
     @State private var inspectedNodeId: UUID? = nil
+    @State private var frontPickerTarget: FrontProxyPickerTarget? = nil
 
     private var filtered: [ProxyNode] {
         engine.nodes.filter { n in
@@ -88,35 +101,61 @@ struct NodesView: View {
                 ScrollView {
                     LazyVStack(spacing: 10) {
                         ForEach(engine.subscriptions) { sub in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("\(sub.name) (\(sub.nodeCount)节点)").font(.subheadline.bold()).foregroundStyle(VpnTheme.textPrimary)
-                                    if let total = sub.totalBytes, total > 0 {
-                                        let used = (Double(sub.uploadBytes ?? 0) + Double(sub.downloadBytes ?? 0)) / 1_073_741_824.0
-                                        Text(String(format: "已用 %.1fGB / %.1fGB", used, Double(total) / 1_073_741_824.0))
-                                            .font(.caption2).foregroundStyle(VpnTheme.textSecondary)
-                                    }
-                                }
-                                Spacer()
-                                Button {
-                                    refreshingSubs.insert(sub.id)
-                                    Task {
-                                        do {
-                                            let (u, c) = try await engine.refreshSubscription(sub.id)
-                                            banner = (true, "「\(u.name)」已更新 \(c) 个节点")
-                                        } catch {
-                                            banner = (false, error.localizedDescription)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("\(sub.name) (\(sub.nodeCount)节点)").font(.subheadline.bold()).foregroundStyle(VpnTheme.textPrimary)
+                                        if let total = sub.totalBytes, total > 0 {
+                                            let used = (Double(sub.uploadBytes ?? 0) + Double(sub.downloadBytes ?? 0)) / 1_073_741_824.0
+                                            Text(String(format: "已用 %.1fGB / %.1fGB", used, Double(total) / 1_073_741_824.0))
+                                                .font(.caption2).foregroundStyle(VpnTheme.textSecondary)
                                         }
-                                        refreshingSubs.remove(sub.id)
                                     }
-                                } label: {
-                                    if refreshingSubs.contains(sub.id) { ProgressView().scaleEffect(0.8) }
-                                    else { Image(systemName: "arrow.clockwise").foregroundStyle(VpnTheme.shieldGreen) }
+                                    Spacer()
+                                    Button {
+                                        frontPickerTarget = .subscription(sub.id)
+                                    } label: {
+                                        Label("前置", systemImage: "arrow.triangle.branch")
+                                            .font(.caption2.bold())
+                                            .padding(.horizontal, 8).padding(.vertical, 5)
+                                            .background(sub.defaultFrontProxyNodeId != nil ? VpnTheme.accentTealBg : VpnTheme.surfaceDark)
+                                            .foregroundStyle(sub.defaultFrontProxyNodeId != nil ? VpnTheme.accentTeal : VpnTheme.textSecondary)
+                                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                                    }
+                                    Button {
+                                        refreshingSubs.insert(sub.id)
+                                        Task {
+                                            do {
+                                                let (u, c) = try await engine.refreshSubscription(sub.id)
+                                                banner = (true, "「\(u.name)」已更新 \(c) 个节点")
+                                            } catch {
+                                                banner = (false, error.localizedDescription)
+                                            }
+                                            refreshingSubs.remove(sub.id)
+                                        }
+                                    } label: {
+                                        if refreshingSubs.contains(sub.id) { ProgressView().scaleEffect(0.8) }
+                                        else { Image(systemName: "arrow.clockwise").foregroundStyle(VpnTheme.shieldGreen) }
+                                    }
+                                    .padding(.leading, 6)
+                                    .disabled(refreshingSubs.contains(sub.id))
+                                    Button { engine.deleteSubscription(sub.id) } label: {
+                                        Image(systemName: "trash").foregroundStyle(VpnTheme.textSecondary)
+                                    }.padding(.leading, 8)
                                 }
-                                .disabled(refreshingSubs.contains(sub.id))
-                                Button { engine.deleteSubscription(sub.id) } label: {
-                                    Image(systemName: "trash").foregroundStyle(VpnTheme.textSecondary)
-                                }.padding(.leading, 8)
+                                if let subFrontId = sub.defaultFrontProxyNodeId {
+                                    if let front = engine.nodes.first(where: { $0.id == subFrontId }) {
+                                        Label("全订阅前置: \(front.name) → 机场落地（零回退）", systemImage: "arrow.triangle.branch")
+                                            .font(.caption2.bold())
+                                            .foregroundStyle(VpnTheme.accentTeal)
+                                            .lineLimit(1)
+                                    } else {
+                                        Label("全订阅前置已失效（已禁止直连落地，请点「前置」重选）", systemImage: "exclamationmark.triangle.fill")
+                                            .font(.caption2.bold())
+                                            .foregroundStyle(VpnTheme.killRed)
+                                            .lineLimit(1)
+                                    }
+                                }
                             }
                             .padding(12).background(VpnTheme.cardDark).clipShape(RoundedRectangle(cornerRadius: 12))
                         }
@@ -181,6 +220,17 @@ struct NodesView: View {
                                             .background(isProtected ? VpnTheme.shieldGreen : VpnTheme.accentTeal).foregroundStyle(VpnTheme.bgDark).clipShape(RoundedRectangle(cornerRadius: 8))
                                     }
                                     Button {
+                                        frontPickerTarget = .node(node.id)
+                                    } label: {
+                                        let hasFront = node.frontProxyNodeId != nil
+                                        let missingFront = hasFront && engine.frontNode(for: node) == nil
+                                        Text("前置")
+                                            .font(.caption.bold()).padding(.horizontal, 9).padding(.vertical, 7)
+                                            .background(missingFront ? VpnTheme.killRedBg : (hasFront ? VpnTheme.accentTealBg : VpnTheme.cardDark))
+                                            .foregroundStyle(missingFront ? VpnTheme.killRed : (hasFront ? VpnTheme.accentTeal : VpnTheme.textPrimary))
+                                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    }
+                                    Button {
                                         testingIds.insert(node.id)
                                         Task {
                                             let res = await engine.testNodeIsolated(node)
@@ -197,10 +247,10 @@ struct NodesView: View {
                                         }
                                     }.disabled(testing)
                                     Button { inspectedNodeId = node.id } label: {
-                                        Image(systemName: "slider.horizontal.3").frame(width: 30, height: 30).foregroundStyle(VpnTheme.textSecondary)
+                                        Image(systemName: "slider.horizontal.3").frame(width: 28, height: 30).foregroundStyle(VpnTheme.textSecondary)
                                     }
                                     Button { engine.deleteNode(node.id) } label: {
-                                        Image(systemName: "trash").frame(width: 30, height: 30).foregroundStyle(VpnTheme.textSecondary)
+                                        Image(systemName: "trash").frame(width: 28, height: 30).foregroundStyle(VpnTheme.textSecondary)
                                     }
                                 }
                             }
@@ -232,6 +282,11 @@ struct NodesView: View {
             )) {
                 if let nid = inspectedNodeId, let node = engine.nodes.first(where: { $0.id == nid }) {
                     NodeInspectorSheet(node: node, engine: engine)
+                }
+            }
+            .sheet(item: $frontPickerTarget) { target in
+                FrontProxyPickerSheet(target: target, engine: engine) { msg in
+                    banner = (true, msg)
                 }
             }
         }
@@ -325,6 +380,7 @@ private struct NodeInspectorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var probeStatus: (Bool, String)? = nil
     @State private var probing = false
+    @State private var showFrontPicker = false
 
     private var liveNode: ProxyNode {
         engine.nodes.first(where: { $0.id == node.id }) ?? node
@@ -395,13 +451,18 @@ private struct NodeInspectorSheet: View {
                             .font(.caption)
                             .foregroundStyle(VpnTheme.warnAmber)
                     } else {
-                        Picker("前置代理节点", selection: Binding<UUID?>(
-                            get: { liveNode.frontProxyNodeId },
-                            set: { engine.setNodeFrontProxy(nodeId: liveNode.id, frontNodeId: $0) }
-                        )) {
-                            Text("无（直接连接此节点）").tag(UUID?.none)
-                            ForEach(engine.eligibleFrontNodes(for: liveNode)) { candidate in
-                                Text("\(candidate.name) (\(candidate.protocol.label))").tag(UUID?.some(candidate.id))
+                        Button { showFrontPicker = true } label: {
+                            HStack {
+                                Text("前置代理节点").foregroundStyle(VpnTheme.textPrimary)
+                                Spacer()
+                                if let front = engine.frontNode(for: liveNode) {
+                                    Text(front.name).font(.caption.bold()).foregroundStyle(VpnTheme.accentTeal).lineLimit(1)
+                                } else if liveNode.frontProxyNodeId != nil {
+                                    Text("已失效（需重选）").font(.caption.bold()).foregroundStyle(VpnTheme.killRed)
+                                } else {
+                                    Text("无（直接连接）").font(.caption).foregroundStyle(VpnTheme.textSecondary)
+                                }
+                                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(VpnTheme.textSecondary)
                             }
                         }
 
@@ -417,7 +478,7 @@ private struct NodeInspectorSheet: View {
                             }
                         }
 
-                        Text("通过 sing-box 严格 detour 链式转发：前置代理连不上落地节点时直接断流并触发黑洞熔断，绝对不会回退走前置代理直接向 Claude 发送请求。")
+                        Text("支持全部机场协议（VLESS/VMess/Trojan/SS/AnyTLS/Hy2/TUIC）与 SOCKS5 作为落地节点。通过 sing-box 严格 detour 链式转发：前置连不上落地时直接断流并触发黑洞熔断，绝对不会回退走前置代理直接向 Claude 发送请求。")
                             .font(.caption2)
                             .foregroundStyle(VpnTheme.textSecondary)
                     }
@@ -497,6 +558,165 @@ private struct NodeInspectorSheet: View {
                     Button("完成") { dismiss() }
                 }
             }
+            .sheet(isPresented: $showFrontPicker) {
+                FrontProxyPickerSheet(target: .node(liveNode.id), engine: engine) { _ in }
+            }
         }
+    }
+}
+
+private struct FrontProxyPickerSheet: View {
+    let target: FrontProxyPickerTarget
+    @ObservedObject var engine: VpnManagerEngine
+    let onPicked: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+
+    private var titleText: String {
+        switch target {
+        case .node(let id):
+            let name = engine.nodes.first(where: { $0.id == id })?.name ?? "节点"
+            return "选择前置代理 · \(name)"
+        case .subscription(let id):
+            let name = engine.subscriptions.first(where: { $0.id == id })?.name ?? "订阅"
+            return "全订阅前置代理 · \(name)"
+        }
+    }
+
+    private var currentFrontId: UUID? {
+        switch target {
+        case .node(let id):
+            return engine.nodes.first(where: { $0.id == id })?.frontProxyNodeId
+        case .subscription(let id):
+            return engine.subscriptions.first(where: { $0.id == id })?.defaultFrontProxyNodeId
+        }
+    }
+
+    private var blockedByDownstream: Bool {
+        if case .node(let id) = target {
+            return engine.isUsedAsFrontProxy(id)
+        }
+        return false
+    }
+
+    private var candidates: [ProxyNode] {
+        let base: [ProxyNode]
+        switch target {
+        case .node(let id):
+            if let landing = engine.nodes.first(where: { $0.id == id }) {
+                base = engine.eligibleFrontNodes(for: landing)
+            } else {
+                base = []
+            }
+        case .subscription:
+            base = engine.nodes.filter { $0.frontProxyNodeId == nil }
+        }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return base }
+        return base.filter {
+            $0.name.localizedCaseInsensitiveContains(q)
+                || $0.server.localizedCaseInsensitiveContains(q)
+                || $0.protocol.label.localizedCaseInsensitiveContains(q)
+                || ($0.lastExitCountry?.localizedCaseInsensitiveContains(q) ?? false)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text("严格单向 detour（前置 → 落地）：若前置连不上落地节点，直接断流并触发黑洞熔断，绝对不会回退走前置节点直接访问 Claude。注意：国内中转入口节点可能拒绝海外前置 IP，请优先用海外直连/落地型机场节点或家宽 SOCKS5。")
+                        .font(.caption2)
+                        .foregroundStyle(VpnTheme.textSecondary)
+                }
+
+                if blockedByDownstream {
+                    Section {
+                        Text("此节点已被其他落地节点选作前置代理，不支持再嵌套绑定前置代理。")
+                            .font(.caption)
+                            .foregroundStyle(VpnTheme.warnAmber)
+                    }
+                } else {
+                    Section {
+                        Button {
+                            applySelection(nil)
+                        } label: {
+                            HStack {
+                                Text("无（直接连接，不走前置代理）").foregroundStyle(VpnTheme.textPrimary)
+                                Spacer()
+                                if currentFrontId == nil {
+                                    Image(systemName: "checkmark").foregroundStyle(VpnTheme.accentTeal)
+                                }
+                            }
+                        }
+                    }
+
+                    Section("可选前置节点（\(candidates.count)）") {
+                        TextField("搜索前置节点（如 新加坡 / Skyline / VLESS）", text: $query)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        ForEach(candidates) { candidate in
+                            Button {
+                                applySelection(candidate.id)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(candidate.protocol.label)
+                                                .font(.caption2.bold())
+                                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                                .background(VpnTheme.accentTealBg)
+                                                .foregroundStyle(VpnTheme.accentTeal)
+                                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                                            Text(candidate.name)
+                                                .font(.subheadline)
+                                                .foregroundStyle(VpnTheme.textPrimary)
+                                                .lineLimit(1)
+                                        }
+                                        HStack(spacing: 6) {
+                                            Text("\(candidate.server):\(candidate.port)")
+                                                .font(.caption2)
+                                                .foregroundStyle(VpnTheme.textSecondary)
+                                                .lineLimit(1)
+                                            if let cc = candidate.lastExitCountry, let ip = candidate.lastExitIp {
+                                                Text("\(cc) · \(ip)")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(VpnTheme.shieldGreen)
+                                            }
+                                        }
+                                    }
+                                    Spacer()
+                                    if currentFrontId == candidate.id {
+                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(VpnTheme.accentTeal)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(titleText)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func applySelection(_ frontId: UUID?) {
+        let frontName = frontId.flatMap { id in engine.nodes.first(where: { $0.id == id })?.name }
+        switch target {
+        case .node(let nodeId):
+            let nodeName = engine.nodes.first(where: { $0.id == nodeId })?.name ?? "节点"
+            engine.setNodeFrontProxy(nodeId: nodeId, frontNodeId: frontId)
+            onPicked(frontName.map { "已为「\(nodeName)」绑定前置「\($0)」" } ?? "已解除「\(nodeName)」的前置代理")
+        case .subscription(let subId):
+            let subName = engine.subscriptions.first(where: { $0.id == subId })?.name ?? "订阅"
+            engine.setSubscriptionFrontProxy(subscriptionId: subId, frontNodeId: frontId)
+            onPicked(frontName.map { "已为订阅「\(subName)」批量绑定前置「\($0)」" } ?? "已解除订阅「\(subName)」的前置代理")
+        }
+        dismiss()
     }
 }

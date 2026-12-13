@@ -175,5 +175,44 @@ struct TunnelConfigTests {
             )
         } catch { nestedThrew = true }
         precondition(nestedThrew, "Nested multi-hop front node must fail closed")
+
+        // Real airport protocol chains (AnyTLS/VLESS/Trojan/SS landing behind airport front proxy).
+        let anytlsFront = ProxyNode(name: "SG-Skyline-AnyTLS", protocol: .anytls, server: "sg.example.com", port: 443,
+            singBoxOutboundJson: #"{"type":"anytls","server":"sg.example.com","server_port":443,"password":"secret","tls":{"enabled":true,"server_name":"sg.example.com"}}"#)
+        let ssFront = ProxyNode(name: "SG-Skyline-SS", protocol: .shadowsocks, server: "sg-ss.example.com", port: 8388,
+            singBoxOutboundJson: #"{"type":"shadowsocks","server":"sg-ss.example.com","server_port":8388,"method":"aes-128-gcm","password":"secret"}"#)
+        var vlessLanding = ProxyNode(name: "TW-Airport-VLESS", protocol: .vless, server: "tw.example.com", port: 443,
+            singBoxOutboundJson: #"{"type":"vless","server":"tw.example.com","server_port":443,"uuid":"11111111-1111-1111-1111-111111111111","flow":"xtls-rprx-vision","tls":{"enabled":true,"server_name":"tw.example.com","utls":{"enabled":true,"fingerprint":"chrome"}}}"#)
+        vlessLanding.frontProxyNodeId = anytlsFront.id
+        var trojanLanding = ProxyNode(name: "TW-Airport-Trojan", protocol: .trojan, server: "tw-tr.example.com", port: 443,
+            singBoxOutboundJson: #"{"type":"trojan","server":"tw-tr.example.com","server_port":443,"password":"pw","tls":{"enabled":true,"server_name":"tw-tr.example.com"}}"#)
+        trojanLanding.frontProxyNodeId = ssFront.id
+
+        for (fileName, tag, landing, front) in [
+            ("tunnel-airport-vless.json", "proxy-airport-vless", vlessLanding, anytlsFront),
+            ("tunnel-airport-trojan.json", "proxy-airport-trojan", trojanLanding, ssFront)
+        ] {
+            let frontTag = "front-\(tag)"
+            let cfg = try TunnelSingBoxConfigGenerator.generateTunnelConfig(
+                node: landing,
+                frontNode: front,
+                probePort: 30007,
+                settings: VpnGuardSettings(globalMode: false),
+                cacheURL: cache,
+                proxyTag: tag
+            )
+            let root = try JSONSerialization.jsonObject(with: Data(cfg.utf8)) as! [String: Any]
+            let outs = root["outbounds"] as! [[String: Any]]
+            let guardSel = outs.first { $0["tag"] as? String == "guard" }!
+            precondition(guardSel["outbounds"] as? [String] == ["sealed", tag])
+            let lOut = outs.first { $0["tag"] as? String == tag }!
+            precondition(lOut["detour"] as? String == frontTag && lOut["domain_resolver"] == nil)
+            let fOut = outs.first { $0["tag"] as? String == frontTag }!
+            precondition(fOut["detour"] == nil && (fOut["domain_resolver"] as? [String: Any])?["strategy"] as? String == "ipv4_only")
+            let route = root["route"] as! [String: Any]
+            precondition(route["final"] as? String != frontTag)
+            precondition(!(route["rules"] as! [[String: Any]]).contains { $0["outbound"] as? String == frontTag })
+            try cfg.write(to: directory.appendingPathComponent(fileName), atomically: true, encoding: .utf8)
+        }
     }
 }

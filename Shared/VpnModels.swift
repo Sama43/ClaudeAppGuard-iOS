@@ -76,6 +76,9 @@ struct SubscriptionProfile: Identifiable, Codable, Equatable {
     var name: String
     var url: String
     var allowDirectBootstrap: Bool = true
+    /// Optional default front/upstream relay node ID applied to all nodes in this airport subscription
+    /// (and preserved for newly rotated nodes on subscription refresh).
+    var defaultFrontProxyNodeId: UUID? = nil
     var lastUpdated: Date? = nil
     var nodeCount: Int = 0
     var uploadBytes: Int64? = nil

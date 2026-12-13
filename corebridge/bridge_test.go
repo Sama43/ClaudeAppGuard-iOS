@@ -23,6 +23,8 @@ func TestGuardStartsSealedWithExistingCache(t *testing.T) {
 		{file: "tunnel-true.json", tag: "proxy-true"},
 		{file: "tunnel-chained-false.json", tag: "proxy-chained-false"},
 		{file: "tunnel-chained-true.json", tag: "proxy-chained-true"},
+		{file: "tunnel-airport-vless.json", tag: "proxy-airport-vless"},
+		{file: "tunnel-airport-trojan.json", tag: "proxy-airport-trojan"},
 	}
 	for _, tc := range cases {
 		raw, err := os.ReadFile(filepath.Join(directory, tc.file))

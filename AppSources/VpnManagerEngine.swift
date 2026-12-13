@@ -640,12 +640,22 @@ final class VpnManagerEngine: ObservableObject {
             throw NSError(domain: "Sub", code: 4, userInfo: [NSLocalizedDescriptionKey: "该订阅已删除"])
         }
         let existingNodes = nodes.filter { $0.subscriptionId == profile.id }
-        let tagged = SubscriptionNodeMerge.merge(batch.nodes, with: existingNodes, subscriptionId: profile.id)
+        var tagged = SubscriptionNodeMerge.merge(batch.nodes, with: existingNodes, subscriptionId: profile.id)
         let removedNodeIds = Set(existingNodes.map(\.id)).subtracting(tagged.map(\.id))
         let activeRemoved = activeNodeId.map { removedNodeIds.contains($0) } ?? false
         let frontRemoved = activeNode?.frontProxyNodeId.map { removedNodeIds.contains($0) } ?? false
         var updated = profile
         if updated.name == "机场订阅", let s = meta.suggestedName, !s.isEmpty { updated.name = s }
+        // Apply subscription-level default front proxy to any newly added or credential-rotated airport nodes
+        // (skipping self-reference or nodes already referenced as another node's front proxy).
+        if let subFrontId = updated.defaultFrontProxyNodeId {
+            let referencedAsFront = Set(nodes.compactMap(\.frontProxyNodeId))
+            for i in tagged.indices where tagged[i].frontProxyNodeId == nil {
+                if tagged[i].id != subFrontId && !referencedAsFront.contains(tagged[i].id) {
+                    tagged[i].frontProxyNodeId = subFrontId
+                }
+            }
+        }
         updated.lastUpdated = Date()
         updated.nodeCount = tagged.count
         updated.uploadBytes = meta.uploadBytes ?? updated.uploadBytes
@@ -726,6 +736,56 @@ final class VpnManagerEngine: ObservableObject {
                 recordLocalEvent(.info, tag: "CHAIN", "已解除「\(updated[idx].name)」的前置代理绑定")
             }
             if activeNodeId == nodeId && vpnStatus == .connected {
+                pushCurrentPayloadToRunningTunnel()
+            }
+        } catch {
+            recordLocalEvent(.critical, tag: "STORAGE", error.localizedDescription)
+        }
+    }
+
+    /// Batch-binds (or clears) a front/upstream relay node for an entire airport subscription.
+    /// Guarantees zero loops: skips the front node itself and any node currently referenced as a front proxy.
+    func setSubscriptionFrontProxy(subscriptionId: UUID, frontNodeId: UUID?) {
+        guard let subIdx = subscriptions.firstIndex(where: { $0.id == subscriptionId }) else { return }
+        if let frontNodeId {
+            guard let front = nodes.first(where: { $0.id == frontNodeId }), front.frontProxyNodeId == nil else {
+                recordLocalEvent(.warn, tag: "CHAIN", "所选前置代理无效或本身已绑定前置代理，已拒绝嵌套链式转发")
+                return
+            }
+        }
+        var updatedSubs = subscriptions
+        updatedSubs[subIdx].defaultFrontProxyNodeId = frontNodeId
+
+        var updatedNodes = nodes
+        let referencedAsFront = Set(nodes.compactMap(\.frontProxyNodeId))
+        var affectedCount = 0
+        var touchedActive = false
+        for i in updatedNodes.indices where updatedNodes[i].subscriptionId == subscriptionId {
+            if let frontNodeId {
+                if updatedNodes[i].id == frontNodeId || referencedAsFront.contains(updatedNodes[i].id) {
+                    continue
+                }
+                updatedNodes[i].frontProxyNodeId = frontNodeId
+                affectedCount += 1
+            } else {
+                if updatedNodes[i].frontProxyNodeId != nil {
+                    updatedNodes[i].frontProxyNodeId = nil
+                    affectedCount += 1
+                }
+            }
+            if updatedNodes[i].id == activeNodeId {
+                touchedActive = true
+            }
+        }
+
+        do {
+            try commitCatalog(nodes: updatedNodes, subscriptions: updatedSubs)
+            if let frontNodeId, let front = updatedNodes.first(where: { $0.id == frontNodeId }) {
+                recordLocalEvent(.info, tag: "CHAIN", "已为订阅「\(updatedSubs[subIdx].name)」的 \(affectedCount) 个机场节点批量绑定前置代理「\(front.name)」（严格 detour 零回退）")
+            } else {
+                recordLocalEvent(.info, tag: "CHAIN", "已解除订阅「\(updatedSubs[subIdx].name)」共 \(affectedCount) 个节点的前置代理绑定")
+            }
+            if touchedActive && vpnStatus == .connected {
                 pushCurrentPayloadToRunningTunnel()
             }
         } catch {
